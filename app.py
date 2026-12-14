@@ -1,5 +1,6 @@
 """
 Pac-Man Tabuleiro — jogo por turnos para dois jogadores (Streamlit).
+Layout: configuração, status e controles ficam ACIMA do tabuleiro (que ocupa a largura toda).
 
 Requisitos: streamlit>=1.37 (st.fragment com run_every), Pillow>=9.1 (recomendado).
 Estrutura esperada:
@@ -11,7 +12,6 @@ Estrutura esperada:
 """
 import base64
 import copy
-import json
 import random
 import re
 import threading
@@ -21,7 +21,6 @@ from io import BytesIO
 from pathlib import Path
 
 import streamlit as st
-import streamlit.components.v1 as components
 from PIL import Image
 
 # =====================================
@@ -34,8 +33,8 @@ st.set_page_config(page_title="Pac-Man Tabuleiro", page_icon="🟡", layout="wid
 # =====================================
 # Legenda:
 # 0 = pastilha comum | 1 = parede | 2 = super pastilha | 3 = túnel
-# 4 = corredor vazio | 5 = Pac-Man | 6 = Blinky (vermelho)
-# 7 = Inky (azul) | 8 = Pinky (verde) | 9 = porta | 10 = Clyde (branco)
+# 4 = interior da casa dos fantasmas | 5 = Pac-Man
+# 7/8/10 = marcadores dentro da casa | 9 = porta (fechada a todos; fantasmas saem sozinhos)
 LABIRINTO = [
     [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
     [1,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,1],
@@ -54,7 +53,7 @@ LABIRINTO = [
     [3,3,3,3,3,3,0,3,3,3,1,4,7,4,8,4,10,1,3,3,3,0,3,3,3,3,3,3],
     [1,1,1,1,1,1,0,1,1,3,1,4,4,4,4,4,4,1,3,1,1,0,1,1,1,1,1,1],
     [3,3,3,3,3,1,0,1,1,3,1,1,1,1,1,1,1,1,3,1,1,0,1,3,3,3,3,3],
-    [3,3,3,3,3,1,0,1,1,6,3,3,3,3,3,3,3,3,3,1,1,0,1,3,3,3,3,3],
+    [3,3,3,3,3,1,0,1,1,3,3,3,3,3,3,3,3,3,3,1,1,0,1,3,3,3,3,3],
     [3,3,3,3,3,1,0,1,1,3,1,1,1,1,1,1,1,1,3,1,1,0,1,3,3,3,3,3],
     [1,1,1,1,1,1,0,1,1,3,1,1,1,1,1,1,1,1,3,1,1,0,1,1,1,1,1,1],
     [1,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,1],
@@ -85,14 +84,32 @@ def _localizar(marcador):
     raise ValueError(f"Marcador {marcador} não encontrado no LABIRINTO.")
 
 
-# Posições iniciais derivadas dos marcadores do próprio mapa (fonte única de verdade).
 POS_INICIAL_PACMAN = _localizar(5)
+
+# Os 4 fantasmas começam juntos DENTRO da casa (linha 14, entre as paredes da casa).
 POS_INICIAIS_FANTASMAS = {
-    "fantasmavermelho": _localizar(6),
-    "fantasmaazul": _localizar(7),
-    "fantasmaverde": _localizar(8),
-    "fantasmabranco": _localizar(10),
+    "fantasmavermelho": (14, 12),
+    "fantasmaazul": (14, 13),
+    "fantasmaverde": (14, 14),
+    "fantasmabranco": (14, 16),
 }
+
+# Células do interior da casa (4 = vazio; 7, 8, 10 = marcadores de fantasma).
+CASA_FANTASMAS = frozenset(
+    (r, c) for r, linha in enumerate(LABIRINTO) for c, v in enumerate(linha) if v in (4, 7, 8, 10)
+)
+# Casa logo acima de cada porta (9): ponto onde o fantasma "aparece" ao sair.
+SAIDAS_DA_CASA = [
+    (r - 1, c) for r, linha in enumerate(LABIRINTO) for c, v in enumerate(linha) if v == 9
+]
+assert all(p in CASA_FANTASMAS for p in POS_INICIAIS_FANTASMAS.values()), "Fantasmas devem iniciar na casa."
+assert SAIDAS_DA_CASA, "O labirinto precisa ter ao menos uma porta (9)."
+
+
+def saida_da_casa(pos):
+    """Casa de saída (fora da porta) mais próxima de 'pos', na horizontal."""
+    return min(SAIDAS_DA_CASA, key=lambda s_: abs(s_[1] - pos[1]))
+
 
 NOMES_FANTASMAS = {
     "fantasmavermelho": "Blinky (vermelho)",
@@ -107,11 +124,12 @@ DIRECOES = {
     "esquerda": (0, -1),
     "direita": (0, 1),
 }
+# (chave, emoji do botão, nome para a dica) — ordem de "D-pad" horizontal.
 ROTULOS_DIRECOES = [
-    ("cima", "⬆️ Cima"),
-    ("baixo", "⬇️ Baixo"),
-    ("esquerda", "⬅️ Esquerda"),
-    ("direita", "➡️ Direita"),
+    ("esquerda", "⬅️", "Esquerda"),
+    ("cima", "⬆️", "Cima"),
+    ("baixo", "⬇️", "Baixo"),
+    ("direita", "➡️", "Direita"),
 ]
 
 PAPEIS = ("pacman", "fantasmas")
@@ -188,7 +206,7 @@ def obter_imagens():
 # =====================================
 # Aumente SCHEMA_SALA sempre que mudar o formato do dicionário da sala: o cache
 # (@st.cache_resource) sobrevive a atualizações de código e manteria salas antigas.
-SCHEMA_SALA = 3
+SCHEMA_SALA = 4
 
 
 @st.cache_resource
@@ -324,8 +342,8 @@ def mover(pos, direcao, labirinto, personagem):
 
     if verificar_parede(labirinto, nr, nc):
         return pos, "parede"
-    if labirinto[nr][nc] == 9 and personagem == "pacman":
-        return pos, "porta"
+    if labirinto[nr][nc] == 9:
+        return pos, "porta"  # ninguém atravessa a porta andando: fantasmas saem sozinhos
     return (nr, nc), "ok"
 
 
@@ -425,12 +443,32 @@ def processar_movimento_pacman(estado, direcao, passos):
 
 def processar_movimento_fantasma(estado, nome, direcao, passos):
     """Move um fantasma até 'passos' casas. Mesmo contrato do Pac-Man: None se inválido
-    no primeiro passo; senão (casas_andadas, encerrar). Parede NÃO encerra a jogada."""
+    no primeiro passo; senão (casas_andadas, encerrar). Parede NÃO encerra a jogada.
+
+    Se o fantasma está dentro da casa, ele SAI automaticamente (sem gastar passo) pela
+    porta mais próxima e só então dá o passo na direção escolhida."""
     pos = estado["pos_fantasmas"][nome]
     eventos = []
     andou = 0
     encerrar = False
     rotulo = NOMES_FANTASMAS[nome]
+
+    saindo = pos in CASA_FANTASMAS
+    inicio = saida_da_casa(pos) if saindo else pos
+
+    # Valida o primeiro passo ANTES de alterar qualquer coisa.
+    if mover(inicio, direcao, LABIRINTO, "fantasma")[1] != "ok":
+        estado["ultimo_evento"] = f"🚫 {rotulo} não pode ir nessa direção. Escolha outra."
+        return None
+
+    if saindo:
+        pos = inicio
+        estado["pos_fantasmas"][nome] = pos
+        eventos.append(f"🚪 {rotulo} saiu da casa.")
+        if pos == estado["pos_pacman"]:  # apareceu em cima do Pac-Man
+            _resolver_encontro(estado, nome, eventos)
+            estado["ultimo_evento"] = " | ".join(eventos)
+            return 0, True
 
     for _ in range(passos):
         nova_pos, motivo = mover(pos, direcao, LABIRINTO, "fantasma")
@@ -446,12 +484,6 @@ def processar_movimento_fantasma(estado, nome, direcao, passos):
             _resolver_encontro(estado, nome, eventos)
             encerrar = True  # comido ou matou: a jogada deste fantasma termina aqui
             break
-
-    if andou == 0:
-        estado["ultimo_evento"] = (
-            (eventos[0] if eventos else "Movimento inválido.") + " Escolha outra direção."
-        )
-        return None
 
     estado["ultimo_evento"] = " | ".join(eventos) if eventos else f"{rotulo} moveu."
     return andou, encerrar
@@ -563,151 +595,92 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
 
 
 # =====================================
-# RENDERIZAÇÃO DO TABULEIRO (HTML/JS)
+# RENDERIZAÇÃO DO TABULEIRO (HTML/CSS puro, sem iframe: acompanha a largura da tela)
 # =====================================
-TEMPLATE_HTML = """
-<style>
-  :root { --cell: 28px; }
-  html, body { margin: 0; background: #000; }
-  body { display: flex; justify-content: center; }
-  #grid {
-    display: grid;
-    grid-template-columns: repeat(__COLUNAS__, minmax(0, 1fr));
-    aspect-ratio: __COLUNAS__ / __LINHAS__;
-    width: 100%;
-    max-width: 800px;
-    margin: auto;
-  }
-  .cell {
-    position: relative; aspect-ratio: 1 / 1; overflow: hidden;
-    user-select: none; background: #000;
-  }
-  .parede { background: #1a1aff; border: 1px solid #0000aa; border-radius: 2px; box-sizing: border-box; }
-  .spr { background-repeat: no-repeat; background-position: center; background-size: contain; image-rendering: pixelated; }
-  .item { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
-  .personagem { width: 90%; height: 90%; filter: drop-shadow(0 0 3px rgba(0,0,0,0.8)); }
-  .pacman { animation: girar 0.3s linear infinite; }
-  @keyframes girar {
-    from { transform: translate(-50%, -50%) rotate(0deg); }
-    to   { transform: translate(-50%, -50%) rotate(360deg); }
-  }
-  .comestivel { filter: sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(0.7); }
-  .poder-ativo { box-shadow: inset 0 0 10px rgba(255, 100, 100, 0.8); }
-  .pastilha { width: 40%; height: 40%; }
-  .superpastilha { width: 70%; height: 70%; }
-  .pastilha-css { width: 22%; height: 22%; border-radius: 50%; background: #ffb8ae; }
-  .superpastilha-css { width: 55%; height: 55%; border-radius: 50%; background: #ffb8ae;
-                       animation: pulsa 0.8s ease-in-out infinite alternate; }
-  @keyframes pulsa { from { opacity: 0.45; } to { opacity: 1; } }
-  .porta { width: 100%; height: 50%; }
-  .porta-css { width: 100%; height: 20%; background: #ffb8de; }
-  .emoji { display: flex; align-items: center; justify-content: center;
-           font-size: calc(var(--cell) * 0.75); line-height: 1; }
-__CSS_SPRITES__
-</style>
-<div id="grid"></div>
-<script>
-  const data = __PAYLOAD__;
-  const grid = document.getElementById("grid");
-  const comidas = new Set(data.comidas);
-  const tem = new Set(data.sprites);
-  const EMOJI = {
-    pacman: "🟡", fantasmavermelho: "🔴", fantasmaazul: "🔵",
-    fantasmaverde: "🟢", fantasmabranco: "⚪"
-  };
+EMOJIS = {
+    "pacman": "🟡",
+    "fantasmavermelho": "🔴",
+    "fantasmaazul": "🔵",
+    "fantasmaverde": "🟢",
+    "fantasmabranco": "⚪",
+}
 
-  function sprite(nome, classes) {
-    const el = document.createElement("div");
-    el.className = "spr item " + classes;
-    if (tem.has(nome)) {
-      el.classList.add("spr-" + nome);
-    } else {
-      el.classList.add("emoji");
-      el.textContent = EMOJI[nome] || "?";
-    }
-    return el;
-  }
-
-  function forma(classes) {
-    const el = document.createElement("div");
-    el.className = "item " + classes;
-    return el;
-  }
-
-  const frag = document.createDocumentFragment();
-  for (let r = 0; r < data.labirinto.length; r++) {
-    for (let c = 0; c < data.labirinto[r].length; c++) {
-      const cell = document.createElement("div");
-      cell.className = "cell";
-      const tipo = data.labirinto[r][c];
-      const key = r + "," + c;
-
-      if (tipo === 1) {
-        cell.classList.add("parede");
-      } else if (tipo === 0 && !comidas.has(key)) {
-        cell.appendChild(tem.has("pastilha") ? sprite("pastilha", "pastilha") : forma("pastilha-css"));
-      } else if (tipo === 2 && !comidas.has(key)) {
-        cell.appendChild(tem.has("superpastilha") ? sprite("superpastilha", "superpastilha") : forma("superpastilha-css"));
-      } else if (tipo === 9) {
-        cell.appendChild(tem.has("porta") ? sprite("porta", "porta") : forma("porta-css"));
-      }
-
-      if (data.pacman === key) {
-        cell.appendChild(sprite("pacman", "personagem pacman"));
-      }
-
-      for (const [nome, pos] of Object.entries(data.fantasmas)) {
-        if (pos === key) {
-          const el = sprite(nome, "personagem");
-          if (data.poder) {
-            el.classList.add("comestivel");
-            cell.classList.add("poder-ativo");
-          }
-          cell.appendChild(el);
-        }
-      }
-      frag.appendChild(cell);
-    }
-  }
-  grid.appendChild(frag);
-
-  function ajustar() {
-    document.documentElement.style.setProperty("--cell", (grid.clientWidth / data.labirinto[0].length) + "px");
-  }
-  window.addEventListener("resize", ajustar);
-  ajustar();
-</script>
+CSS_TABULEIRO = """
+.pm-board{display:grid;grid-template-columns:repeat(__COLUNAS__,minmax(0,1fr));aspect-ratio:__COLUNAS__/__LINHAS__;width:100%;max-width:min(100%,960px,calc((100vh - 40px) * __COLUNAS__ / __LINHAS__));margin:0 auto;background:#000;container-type:inline-size}
+.pm-cell{position:relative;aspect-ratio:1/1;overflow:hidden;background:#000}
+.pm-wall{background:#1a1aff;border:1px solid #0000aa;border-radius:2px;box-sizing:border-box}
+.pm-spr{background-repeat:no-repeat;background-position:center;background-size:contain;image-rendering:pixelated}
+.pm-item{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
+.pm-char{width:90%;height:90%;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
+.pm-pacman{animation:pm-girar .3s linear infinite}
+@keyframes pm-girar{from{transform:translate(-50%,-50%) rotate(0deg)}to{transform:translate(-50%,-50%) rotate(360deg)}}
+.pm-comestivel{filter:sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(.7)}
+.pm-poder{box-shadow:inset 0 0 10px rgba(255,100,100,.8)}
+.pm-pastilha{width:40%;height:40%}
+.pm-super{width:70%;height:70%}
+.pm-pastilha-css{width:22%;height:22%;border-radius:50%;background:#ffb8ae}
+.pm-super-css{width:55%;height:55%;border-radius:50%;background:#ffb8ae;animation:pm-pulsa .8s ease-in-out infinite alternate}
+@keyframes pm-pulsa{from{opacity:.45}to{opacity:1}}
+.pm-porta{width:100%;height:50%}
+.pm-porta-css{width:100%;height:20%;background:#ffb8de}
+.pm-emoji{display:flex;align-items:center;justify-content:center;line-height:1;font-size:clamp(9px,2.6vw,22px);font-size:calc(100cqw / __COLUNAS__ * .75)}
 """
 
 
-def renderizar_tabuleiro(estado):
+def html_tabuleiro(estado):
+    """Gera o tabuleiro como UMA string HTML numa linha só (sem linhas em branco, que
+    quebrariam o parser de Markdown). Cada imagem entra uma única vez, no CSS."""
     imgs = obter_imagens()
-    sprites_ok = [k for k, v in imgs.items() if v]
+    ok = {k for k, v in imgs.items() if v}
 
-    # Cada imagem entra UMA vez no CSS (antes: repetida em cada <img>, centenas de vezes).
-    css_sprites = "\n".join(
-        f"  .spr-{k} {{ background-image: url(data:image/png;base64,{imgs[k]}); }}"
-        for k in sprites_ok
+    css = CSS_TABULEIRO.replace("__COLUNAS__", str(COLUNAS)).replace("__LINHAS__", str(LINHAS))
+    css += "".join(
+        f".pm-spr-{k}{{background-image:url(data:image/png;base64,{imgs[k]})}}\n" for k in sorted(ok)
     )
+    css = " ".join(linha.strip() for linha in css.splitlines() if linha.strip())
 
-    payload = json.dumps(
-        {
-            "labirinto": LABIRINTO,
-            "pacman": f"{estado['pos_pacman'][0]},{estado['pos_pacman'][1]}",
-            "fantasmas": {n: f"{p[0]},{p[1]}" for n, p in estado["pos_fantasmas"].items()},
-            "comidas": [f"{r},{c}" for r, c in estado["pastilhas_comidas"]],
-            "poder": estado["poder_ativo"] > 0,
-            "sprites": sprites_ok,
-        }
-    ).replace("</", "<\\/")  # nunca permite fechar a tag <script> por dentro do JSON
+    def sprite(nome, classes):
+        if nome in ok:
+            return f'<div class="pm-spr pm-item {classes} pm-spr-{nome}"></div>'
+        return f'<div class="pm-item pm-emoji {classes}">{EMOJIS[nome]}</div>'
 
-    html = (
-        TEMPLATE_HTML.replace("__COLUNAS__", str(COLUNAS))
-        .replace("__LINHAS__", str(LINHAS))
-        .replace("__CSS_SPRITES__", css_sprites)
-        .replace("__PAYLOAD__", payload)
-    )
-    components.html(html, height=900, scrolling=False)
+    comidas = estado["pastilhas_comidas"]
+    poder = estado["poder_ativo"] > 0
+    fantasmas_em = {}
+    for nome, pos in estado["pos_fantasmas"].items():
+        fantasmas_em.setdefault(tuple(pos), []).append(nome)
+
+    celulas = []
+    for r, linha in enumerate(LABIRINTO):
+        for c, tipo in enumerate(linha):
+            if tipo == 1:
+                celulas.append('<div class="pm-cell pm-wall"></div>')
+                continue
+            pos = (r, c)
+            filhos = []
+            if tipo == 0 and pos not in comidas:
+                filhos.append(sprite("pastilha", "pm-pastilha") if "pastilha" in ok
+                              else '<div class="pm-item pm-pastilha-css"></div>')
+            elif tipo == 2 and pos not in comidas:
+                filhos.append(sprite("superpastilha", "pm-super") if "superpastilha" in ok
+                              else '<div class="pm-item pm-super-css"></div>')
+            elif tipo == 9:
+                filhos.append(sprite("porta", "pm-porta") if "porta" in ok
+                              else '<div class="pm-item pm-porta-css"></div>')
+            if tuple(estado["pos_pacman"]) == pos:
+                filhos.append(sprite("pacman", "pm-char pm-pacman"))
+            classe_cel = "pm-cell"
+            for nome in fantasmas_em.get(pos, []):
+                filhos.append(sprite(nome, "pm-char" + (" pm-comestivel" if poder else "")))
+                if poder:
+                    classe_cel += " pm-poder"
+            celulas.append(f'<div class="{classe_cel}">{"".join(filhos)}</div>')
+
+    return f"<style>{css}</style><div class=\"pm-board\">{''.join(celulas)}</div>"
+
+
+def renderizar_tabuleiro(estado):
+    st.markdown(html_tabuleiro(estado), unsafe_allow_html=True)
 
 
 # =====================================
@@ -733,8 +706,22 @@ def cb_reiniciar(codigo, papel, token):
 # =====================================
 # INTERFACE PRINCIPAL
 # =====================================
-st.title("🟡 Pac-Man Tabuleiro")
-st.markdown("Jogo por turnos • Jogador 1: Pac-Man • Jogador 2: Fantasmas")
+def desenhar_direcoes(prefixo, texto, validas, codigo, papel, token):
+    """Uma linha: texto à esquerda e os 4 botões de direção à direita (só os válidos ficam ativos)."""
+    colunas = st.columns([3, 1, 1, 1, 1])
+    colunas[0].markdown(texto)
+    for col, (chave, emoji, nome) in zip(colunas[1:], ROTULOS_DIRECOES):
+        col.button(
+            emoji,
+            key=f"{prefixo}_{chave}",
+            help=nome,
+            disabled=chave not in validas,
+            on_click=cb_acao,
+            args=(codigo, papel, token, "mover", chave),
+        )
+
+
+st.markdown("### 🟡 Pac-Man Tabuleiro")
 
 # Sala e papel sobrevivem ao F5 via parâmetros da URL.
 st.session_state.setdefault("token", uuid.uuid4().hex)
@@ -742,20 +729,25 @@ st.session_state.setdefault("input_sala", st.query_params.get("sala", "TESTE01")
 _papel_url = st.query_params.get("papel", "pacman")
 st.session_state.setdefault("input_papel", _papel_url if _papel_url in PAPEIS else "pacman")
 
-with st.sidebar:
-    st.header("⚙️ Configuração")
-    st.text_input("Código da Sala:", key="input_sala", max_chars=20)
-    st.radio(
-        "Seu Papel:",
-        PAPEIS,
-        key="input_papel",
-        format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas",
-    )
+with st.expander("⚙️ Configuração da sala e reinício", expanded=False):
+    cfg1, cfg2 = st.columns(2)
+    with cfg1:
+        st.text_input("Código da Sala:", key="input_sala", max_chars=20)
+    with cfg2:
+        st.radio(
+            "Seu Papel:",
+            PAPEIS,
+            key="input_papel",
+            horizontal=True,
+            format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas",
+        )
     st.caption("Abra duas abas (ou dois aparelhos) com o mesmo código, cada um com um papel.")
 
     faltando = [k for k, v in obter_imagens().items() if not v]
     if faltando:
         st.warning("Assets não encontrados (usando emojis no lugar): " + ", ".join(faltando))
+
+    slot_reinicio = st.container()  # preenchido mais abaixo, quando soubermos se pode jogar
 
 codigo = normalizar_codigo(st.session_state["input_sala"])
 papel = st.session_state["input_papel"]
@@ -786,31 +778,8 @@ if estado is None:
 if vigiar_sala is not None:
     vigiar_sala(codigo, papel, token, estado["versao"], pode_jogar)
 
-outro_papel = "fantasmas" if papel == "pacman" else "pacman"
-_dono_outro = estado["donos"].get(outro_papel)
-_outro_online = _dono_outro is not None and (time.time() - _dono_outro["visto"]) <= PRESENCA_TIMEOUT
-with st.sidebar:
-    st.caption("🟢 Oponente conectado" if _outro_online else "⚪ Aguardando oponente entrar na sala")
-
-renderizar_tabuleiro(estado)
-
-# Status
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("⭐ Pontos", estado["pontos"])
-c2.metric("❤️ Vidas", estado["vidas"])
-c3.metric("⚡ Poder (rodadas)", estado["poder_ativo"])
-c4.metric("🎲 Turno", "Pac-Man" if estado["turno"] == "pacman" else "Fantasmas")
-st.caption(f"Pastilhas: {len(estado['pastilhas_comidas'])}/{TOTAL_PASTILHAS}")
-
-st.info(estado["ultimo_evento"])
-
-aviso = st.session_state.pop("aviso", None)
-if aviso:
-    st.warning(aviso)
-
-# Reinício da partida (com confirmação durante o jogo)
-with st.sidebar:
-    st.divider()
+# ---- Reinício (dentro do expander de configuração) ----
+with slot_reinicio:
     if pode_jogar:
         confirmar = st.checkbox("Confirmo reiniciar a partida", key="conf_reset")
         st.button(
@@ -821,6 +790,30 @@ with st.sidebar:
             args=(codigo, papel, token),
         )
 
+# ---- Barra de status (horizontal, compacta) ----
+outro_papel = "fantasmas" if papel == "pacman" else "pacman"
+_dono_outro = estado["donos"].get(outro_papel)
+_outro_online = _dono_outro is not None and (time.time() - _dono_outro["visto"]) <= PRESENCA_TIMEOUT
+_turno_txt = "🟡 Pac-Man" if estado["turno"] == "pacman" else "👻 Fantasmas"
+st.markdown(
+    '<div style="display:flex;flex-wrap:wrap;gap:.25rem 1.1rem;align-items:center;font-size:1.05rem;margin:.1rem 0 .3rem">'
+    f'<span>⭐ <b>{estado["pontos"]}</b></span>'
+    f'<span>❤️ <b>{estado["vidas"]}</b></span>'
+    f'<span>⚡ <b>{estado["poder_ativo"]}</b></span>'
+    f'<span>🍬 <b>{len(estado["pastilhas_comidas"])}/{TOTAL_PASTILHAS}</b></span>'
+    f'<span>🎲 <b>{_turno_txt}</b></span>'
+    f'<span>{"🟢" if _outro_online else "⚪"} {codigo}</span>'
+    "</div>",
+    unsafe_allow_html=True,
+)
+
+st.info(estado["ultimo_evento"])
+
+aviso = st.session_state.pop("aviso", None)
+if aviso:
+    st.warning(aviso)
+
+# ---- Controles (acima do tabuleiro) ----
 if estado["fase"] == "derrota":
     st.error("💀 O Pac-Man perdeu!")
 elif estado["fase"] == "vitoria":
@@ -834,81 +827,68 @@ if estado["fase"] != "jogando":
             on_click=cb_reiniciar,
             args=(codigo, papel, token),
         )
-    st.stop()
 
-# =====================================
-# CONTROLES
-# =====================================
-if not pode_jogar:
+elif not pode_jogar:
     st.warning(
         "Este papel já está sendo usado por outra pessoa nesta sala. "
-        "Escolha o outro papel na barra lateral ou aguarde (o papel é liberado após "
+        "Escolha o outro papel em ⚙️ Configuração ou aguarde (o papel é liberado após "
         f"{PRESENCA_TIMEOUT}s sem atividade)."
     )
 
 elif papel == "pacman" and estado["turno"] == "pacman":
-    st.subheader("🟡 Seu turno, Pac-Man!")
     passos = estado["dado_pacman"]
-
     if passos is None:
-        st.button(
-            "🎲 Rolar Dado de Movimento",
+        t, b = st.columns([3, 2])
+        t.markdown("**🟡 Seu turno, Pac-Man!**")
+        b.button(
+            "🎲 Rolar dado",
             key="p_rolar",
             on_click=cb_acao,
             args=(codigo, papel, token, "rolar"),
         )
     else:
-        st.write(f"Passos restantes: **{passos}** — cada clique move 1 casa. Escolha a direção:")
         validas = direcoes_validas(estado["pos_pacman"], "pacman")
-        colunas = st.columns(4)
-        for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
-            with col:
-                st.button(
-                    rotulo,
-                    key=f"p_{chave}",
-                    disabled=chave not in validas,
-                    on_click=cb_acao,
-                    args=(codigo, papel, token, "mover", chave),
-                )
+        desenhar_direcoes(
+            "p", f"**🟡 Passos: {passos}**<br>1 casa por clique", validas, codigo, papel, token
+        )
 
 elif papel == "fantasmas" and estado["turno"] == "fantasmas":
-    st.subheader("👻 Seu turno, Fantasmas!")
     cor = estado["dado_cor"]
-
+    passos = estado["dado_mov"]
     if cor is None:
-        st.button(
-            "🎲 Rolar Dado de Cor (escolhe o fantasma)",
+        t, b = st.columns([3, 2])
+        t.markdown("**👻 Seu turno, Fantasmas!**")
+        b.button(
+            "🎲 Dado de cor",
             key="f_rolar_cor",
             on_click=cb_acao,
             args=(codigo, papel, token, "rolar_cor"),
         )
+    elif passos is None:
+        t, b = st.columns([3, 2])
+        t.markdown(f"**👻 {NOMES_FANTASMAS[cor]}**")
+        b.button(
+            "🎲 Dado de movimento",
+            key="f_rolar_mov",
+            on_click=cb_acao,
+            args=(codigo, papel, token, "rolar_mov"),
+        )
     else:
-        st.write(f"O dado escolheu: **{NOMES_FANTASMAS[cor].upper()}**")
-        passos = estado["dado_mov"]
-
-        if passos is None:
-            st.button(
-                "🎲 Rolar Dado de Movimento",
-                key="f_rolar_mov",
-                on_click=cb_acao,
-                args=(codigo, papel, token, "rolar_mov"),
-            )
-        else:
-            st.write(f"Passos restantes: **{passos}** — cada clique move 1 casa. Escolha a direção:")
-            validas = direcoes_validas(estado["pos_fantasmas"][cor], "fantasma")
-            colunas = st.columns(4)
-            for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
-                with col:
-                    st.button(
-                        rotulo,
-                        key=f"f_{chave}",
-                        disabled=chave not in validas,
-                        on_click=cb_acao,
-                        args=(codigo, papel, token, "mover", chave),
-                    )
+        pos_f = estado["pos_fantasmas"][cor]
+        na_casa = pos_f in CASA_FANTASMAS
+        validas = direcoes_validas(saida_da_casa(pos_f) if na_casa else pos_f, "fantasma")
+        dica = "🏠 sai da casa ao mover" if na_casa else "1 casa por clique"
+        desenhar_direcoes(
+            "f",
+            f"**👻 {NOMES_FANTASMAS[cor]}**<br>Passos: {passos} · {dica}",
+            validas, codigo, papel, token,
+        )
 
 else:
-    st.info(f"⏳ Aguardando o turno do outro jogador... (Turno atual: {estado['turno'].upper()})")
+    t, b = st.columns([4, 1])
+    t.markdown(f"⏳ Aguardando o outro jogador… (turno: **{estado['turno'].upper()}**)")
+    # Atualização manual (útil se o Streamlit for mais antigo que 1.37 ou a rede oscilar)
+    b.button("🔄", key="btn_atualizar", help="Atualizar")
 
-# Atualização manual (útil se o Streamlit for mais antigo que 1.37 ou a rede oscilar)
-st.button("🔄 Atualizar", key="btn_atualizar")
+# ---- Tabuleiro (abaixo de tudo, ocupando a largura da tela) ----
+renderizar_tabuleiro(estado)
