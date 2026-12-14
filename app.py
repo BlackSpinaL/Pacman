@@ -186,12 +186,17 @@ def obter_imagens():
 # =====================================
 # SERVIDOR DE SALAS (MULTIPLAYER)
 # =====================================
+# Aumente SCHEMA_SALA sempre que mudar o formato do dicionário da sala: o cache
+# (@st.cache_resource) sobrevive a atualizações de código e manteria salas antigas.
+SCHEMA_SALA = 2
+
+
 @st.cache_resource
-def obter_servidor():
+def obter_servidor(schema):
     return {"salas": {}, "lock": threading.RLock()}
 
 
-SERVIDOR = obter_servidor()
+SERVIDOR = obter_servidor(SCHEMA_SALA)
 SALAS = SERVIDOR["salas"]
 LOCK = SERVIDOR["lock"]
 
@@ -232,9 +237,14 @@ def garantir_sala(codigo):
     """Obtém (ou cria) a sala. Chamar SEMPRE com LOCK adquirido.
     Retorna None se o servidor atingiu o limite de salas."""
     agora = time.time()
-    for cod in [c for c, s in SALAS.items() if agora - s["ultimo_acesso"] > SALA_TTL_SEGUNDOS]:
+    # .get(): salas de formato antigo (sem "ultimo_acesso") são descartadas, nunca quebram o app.
+    for cod in [c for c, s in SALAS.items()
+                if agora - s.get("ultimo_acesso", 0) > SALA_TTL_SEGUNDOS]:
         del SALAS[cod]
     sala = SALAS.get(codigo)
+    if sala is not None and not set(nova_sala()).issubset(sala):
+        del SALAS[codigo]  # formato incompatível: recria do zero
+        sala = None
     if sala is None:
         if len(SALAS) >= MAX_SALAS:
             return None
