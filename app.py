@@ -268,13 +268,24 @@ def renderizar_tabuleiro(estado, papel):
 
     html = f"""
     <style>
-        body {{ margin: 0; background: #000; }}
-        .grid {{ display: grid; gap: 0; margin: auto; }}
+        body {{ margin: 0; background: #000; display: flex; justify-content: center; }}
+        /* Força as células a serem quadradas */
+        .grid {{
+            display: grid;
+            grid-template-columns: repeat({COLUNAS}, 1fr);
+            /* O aspect-ratio garante que a altura seja proporcional à largura */
+            aspect-ratio: {COLUNAS} / {LINHAS};
+            width: 100%;
+            max-width: 800px; 
+            margin: auto;
+        }}
         .cell {{
             display: flex; align-items: center; justify-content: center;
             user-select: none; position: relative;
+            /* Força o quadrado */
+            aspect-ratio: 1 / 1;
         }}
-        .parede {{ background: #1a1aff; border-radius: 3px; border: 1px solid #0000aa; }}
+        .parede {{ background: #1a1aff; border-radius: 2px; border: 1px solid #0000aa; }}
         .corredor {{ background: #000; }}
         
         .personagem {{
@@ -294,8 +305,8 @@ def renderizar_tabuleiro(estado, papel):
         .fantasma-comestivel {{ filter: sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(0.7); }}
         .poder-ativo {{ box-shadow: inset 0 0 10px rgba(255, 100, 100, 0.8); }}
     </style>
-    <div id="raiz" style="width:100%; max-width:900px; margin:auto;">
-        <div id="grid" class="grid" style="grid-template-columns: repeat({COLUNAS}, 1fr);"></div>
+    <div id="raiz" style="width:100%; display:flex; justify-content:center;">
+        <div id="grid" class="grid"></div>
     </div>
     <script>
         const data = {payload};
@@ -357,7 +368,8 @@ def renderizar_tabuleiro(estado, papel):
         }}
     </script>
     """
-    components.html(html, height=650)
+    # Aumentamos a altura do iframe para o labirinto caber inteiro
+    components.html(html, height=900, scrolling=False)
 
 # =====================================
 # INTERFACE PRINCIPAL
