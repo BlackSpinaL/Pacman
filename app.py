@@ -1,13 +1,27 @@
-import streamlit as st
-import streamlit.components.v1 as components
-import random
+"""
+Pac-Man Tabuleiro — jogo por turnos para dois jogadores (Streamlit).
+
+Requisitos: streamlit>=1.37 (st.fragment com run_every), Pillow>=9.1 (recomendado).
+Estrutura esperada:
+    app.py
+    assets/pacman.png, fantasmavermelho.png, fantasmaazul.png,
+           fantasmaverde.png, fantasmabranco.png, porta.png,
+           pastilha.png, superpastilha.png
+(Se algum asset faltar, o jogo continua jogável usando emojis/formas CSS.)
+"""
+import base64
+import copy
 import json
+import random
+import re
 import threading
 import time
-import copy
-import base64
-from pathlib import Path
+import uuid
 from io import BytesIO
+from pathlib import Path
+
+import streamlit as st
+import streamlit.components.v1 as components
 from PIL import Image
 
 # =====================================
@@ -22,7 +36,6 @@ st.set_page_config(page_title="Pac-Man Tabuleiro", page_icon="🟡", layout="wid
 # 0 = pastilha comum | 1 = parede | 2 = super pastilha | 3 = túnel
 # 4 = corredor vazio | 5 = Pac-Man | 6 = Blinky (vermelho)
 # 7 = Inky (azul) | 8 = Pinky (verde) | 9 = porta | 10 = Clyde (branco)
-
 LABIRINTO = [
     [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],
     [1,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,1],
@@ -59,13 +72,33 @@ LABIRINTO = [
 
 LINHAS = len(LABIRINTO)
 COLUNAS = len(LABIRINTO[0])
+# Falha cedo e com mensagem clara se alguma linha do mapa tiver tamanho errado.
+assert all(len(_l) == COLUNAS for _l in LABIRINTO), "Todas as linhas do LABIRINTO devem ter o mesmo tamanho."
 
-POS_INICIAL_PACMAN = (23, 7)
+
+def _localizar(marcador):
+    """Procura no labirinto a célula marcada (5=Pac-Man, 6/7/8/10=fantasmas)."""
+    for r, linha in enumerate(LABIRINTO):
+        for c, valor in enumerate(linha):
+            if valor == marcador:
+                return (r, c)
+    raise ValueError(f"Marcador {marcador} não encontrado no LABIRINTO.")
+
+
+# Posições iniciais derivadas dos marcadores do próprio mapa (fonte única de verdade).
+POS_INICIAL_PACMAN = _localizar(5)
 POS_INICIAIS_FANTASMAS = {
-    "fantasmavermelho": (14, 12),
-    "fantasmaazul":   (14, 13),
-    "fantasmaverde":  (14, 14),
-    "fantasmabranco": (14, 16),
+    "fantasmavermelho": _localizar(6),
+    "fantasmaazul": _localizar(7),
+    "fantasmaverde": _localizar(8),
+    "fantasmabranco": _localizar(10),
+}
+
+NOMES_FANTASMAS = {
+    "fantasmavermelho": "Blinky (vermelho)",
+    "fantasmaazul": "Inky (azul)",
+    "fantasmaverde": "Pinky (verde)",
+    "fantasmabranco": "Clyde (branco)",
 }
 
 DIRECOES = {
@@ -74,35 +107,81 @@ DIRECOES = {
     "esquerda": (0, -1),
     "direita": (0, 1),
 }
+ROTULOS_DIRECOES = [
+    ("cima", "⬆️ Cima"),
+    ("baixo", "⬇️ Baixo"),
+    ("esquerda", "⬅️ Esquerda"),
+    ("direita", "➡️ Direita"),
+]
+
+PAPEIS = ("pacman", "fantasmas")
+
+# Todas as pastilhas (comuns e super) existentes no mapa: base da condição de vitória.
+TODAS_PASTILHAS = frozenset(
+    (r, c) for r, linha in enumerate(LABIRINTO) for c, v in enumerate(linha) if v in (0, 2)
+)
+TOTAL_PASTILHAS = len(TODAS_PASTILHAS)
+
+# Regras / parâmetros
+VIDAS_INICIAIS = 3
+PONTOS_PASTILHA = 10
+PONTOS_SUPER = 50
+PONTOS_FANTASMA = 200
+PODER_RODADAS = 5                    # rodadas completas (Pac-Man + Fantasmas)
+RESETAR_FANTASMAS_NA_MORTE = True    # como no Pac-Man clássico: evita "spawn camping"
+
+# Infraestrutura
+MAX_SALAS = 100
+SALA_TTL_SEGUNDOS = 2 * 60 * 60      # salas inativas por 2h são removidas
+PRESENCA_TIMEOUT = 20                # segundos sem sinal => papel liberado
+INTERVALO_POLLING = 2                # segundos entre verificações de nova jogada
 
 # =====================================
-# CARREGAMENTO DE IMAGENS (COM REDIMENSIONAMENTO)
+# CARREGAMENTO DE IMAGENS (COM CACHE E REDIMENSIONAMENTO)
 # =====================================
-def carregar_imagem_base64(caminho_relativo, tamanho=None):
-    caminho = Path(__file__).parent / caminho_relativo
+try:
+    _RESAMPLE = Image.Resampling.NEAREST
+except AttributeError:  # Pillow < 9.1
+    _RESAMPLE = Image.NEAREST
+
+ARQUIVOS_IMAGENS = {
+    "pacman": ("assets/pacman.png", (64, 64)),
+    "fantasmavermelho": ("assets/fantasmavermelho.png", (64, 64)),
+    "fantasmaazul": ("assets/fantasmaazul.png", (64, 64)),
+    "fantasmaverde": ("assets/fantasmaverde.png", (64, 64)),
+    "fantasmabranco": ("assets/fantasmabranco.png", (64, 64)),
+    "porta": ("assets/porta.png", (64, 32)),
+    "pastilha": ("assets/pastilha.png", (32, 32)),
+    "superpastilha": ("assets/superpastilha.png", (48, 48)),
+}
+
+
+def _carregar_imagem_base64(caminho, tamanho=None):
+    """Lê, redimensiona e codifica uma imagem. Retorna None se não existir/for inválida."""
     if not caminho.exists():
         return None
     try:
-        img = Image.open(caminho).convert("RGBA")
+        with Image.open(caminho) as original:
+            img = original.convert("RGBA")
         if tamanho:
-            # Usa NEAREST para não borrar a pixel art
-            img = img.resize(tamanho, Image.Resampling.NEAREST)
+            # NEAREST para não borrar a pixel art
+            img = img.resize(tamanho, _RESAMPLE)
         buf = BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode()
     except Exception:
         return None
 
-# Carregando as imagens com os nomes exatos da sua pasta
-PACMAN_B64 = carregar_imagem_base64("assets/pacman.png", (64, 64))
-F_VERMELHO_B64 = carregar_imagem_base64("assets/fantasmavermelho.png", (64, 64))
-F_AZUL_B64 = carregar_imagem_base64("assets/fantasmaazul.png", (64, 64))
-F_VERDE_B64 = carregar_imagem_base64("assets/fantasmaverde.png", (64, 64))
-F_BRANCO_B64 = carregar_imagem_base64("assets/fantasmabranco.png", (64, 64))
-CEREJA_B64 = carregar_imagem_base64("assets/cereja.png", (64, 64))
-PORTA_B64 = carregar_imagem_base64("assets/porta.png", (64, 32))
-PASTILHA_B64 = carregar_imagem_base64("assets/pastilha.png", (32, 32))
-SUPER_PASTILHA_B64 = carregar_imagem_base64("assets/superpastilha.png", (48, 48))
+
+@st.cache_data(show_spinner=False)
+def obter_imagens():
+    """Carrega todos os assets UMA vez (e não a cada rerun do Streamlit)."""
+    base = Path(__file__).parent
+    return {
+        chave: _carregar_imagem_base64(base / rel, tam)
+        for chave, (rel, tam) in ARQUIVOS_IMAGENS.items()
+    }
+
 
 # =====================================
 # SERVIDOR DE SALAS (MULTIPLAYER)
@@ -111,9 +190,19 @@ SUPER_PASTILHA_B64 = carregar_imagem_base64("assets/superpastilha.png", (48, 48)
 def obter_servidor():
     return {"salas": {}, "lock": threading.RLock()}
 
+
 SERVIDOR = obter_servidor()
 SALAS = SERVIDOR["salas"]
 LOCK = SERVIDOR["lock"]
+
+_CODIGO_RE = re.compile(r"^[A-Z0-9_-]{3,20}$")
+
+
+def normalizar_codigo(texto):
+    """Padroniza o código da sala. Retorna None se for inválido."""
+    codigo = (texto or "").strip().upper()
+    return codigo if _CODIGO_RE.fullmatch(codigo) else None
+
 
 def nova_sala():
     return {
@@ -121,23 +210,86 @@ def nova_sala():
         "turno": "pacman",
         "pos_pacman": POS_INICIAL_PACMAN,
         "pos_fantasmas": dict(POS_INICIAIS_FANTASMAS),
-        "pastilhas_comidas": [],
+        "pastilhas_comidas": set(),
         "pontos": 0,
-        "vidas": 3,
+        "vidas": VIDAS_INICIAIS,
         "poder_ativo": 0,
+        "dado_pacman": None,   # agora fica no servidor: não dá para re-rolar nem perder no F5
         "dado_cor": None,
         "dado_mov": None,
         "ultimo_evento": "Pac-Man começa! Role o dado.",
         "fase": "jogando",
+        "donos": {},           # papel -> {"token": str, "visto": timestamp}
+        "ultimo_acesso": time.time(),
     }
+
 
 def tocar(estado):
     estado["versao"] += 1
 
+
 def garantir_sala(codigo):
-    if codigo not in SALAS:
-        SALAS[codigo] = nova_sala()
-    return SALAS[codigo]
+    """Obtém (ou cria) a sala. Chamar SEMPRE com LOCK adquirido.
+    Retorna None se o servidor atingiu o limite de salas."""
+    agora = time.time()
+    for cod in [c for c, s in SALAS.items() if agora - s["ultimo_acesso"] > SALA_TTL_SEGUNDOS]:
+        del SALAS[cod]
+    sala = SALAS.get(codigo)
+    if sala is None:
+        if len(SALAS) >= MAX_SALAS:
+            return None
+        sala = SALAS[codigo] = nova_sala()
+    sala["ultimo_acesso"] = agora
+    return sala
+
+
+def reiniciar_sala(codigo):
+    """Recria a sala preservando donos dos papéis e avançando a versão. Chamar com LOCK."""
+    antiga = SALAS.get(codigo)
+    nova = nova_sala()
+    if antiga is not None:
+        nova["donos"] = antiga["donos"]
+        nova["versao"] = antiga["versao"] + 1
+    SALAS[codigo] = nova
+
+
+def reivindicar_papel(sala, papel, token):
+    """Garante que apenas UMA sessão controle cada papel. Chamar com LOCK.
+    Retorna True se esta sessão é a dona do papel."""
+    agora = time.time()
+    # Se a sessão trocou de papel, libera o anterior.
+    for outro in [p for p, d in sala["donos"].items() if p != papel and d["token"] == token]:
+        del sala["donos"][outro]
+    dono = sala["donos"].get(papel)
+    if dono is None or dono["token"] == token or agora - dono["visto"] > PRESENCA_TIMEOUT:
+        if dono is None or dono["token"] != token:
+            tocar(sala)  # alguém entrou/assumiu: avisa a outra aba
+        sala["donos"][papel] = {"token": token, "visto": agora}
+        return True
+    return False
+
+
+def _vigiar_sala(codigo, papel, token, versao_vista, pode_jogar):
+    """Roda a cada poucos segundos: mantém presença e força rerun se houve jogada nova."""
+    with LOCK:
+        sala = SALAS.get(codigo)
+        if sala is None:
+            atual = None
+        else:
+            sala["ultimo_acesso"] = time.time()
+            if pode_jogar:
+                reivindicar_papel(sala, papel, token)
+            atual = sala["versao"]
+    if atual != versao_vista:
+        st.rerun()
+
+
+# st.fragment(run_every=...) exige Streamlit >= 1.37. Sem ele, resta o botão manual.
+if hasattr(st, "fragment"):
+    vigiar_sala = st.fragment(run_every=INTERVALO_POLLING)(_vigiar_sala)
+else:  # pragma: no cover
+    vigiar_sala = None
+
 
 # =====================================
 # LÓGICA DO JOGO
@@ -146,6 +298,7 @@ def verificar_parede(labirinto, r, c):
     if r < 0 or r >= LINHAS or c < 0 or c >= COLUNAS:
         return True
     return labirinto[r][c] == 1
+
 
 def mover(pos, direcao, labirinto, personagem):
     r, c = pos
@@ -160,216 +313,365 @@ def mover(pos, direcao, labirinto, personagem):
 
     if verificar_parede(labirinto, nr, nc):
         return pos, "parede"
-
     if labirinto[nr][nc] == 9 and personagem == "pacman":
         return pos, "porta"
-
     return (nr, nc), "ok"
 
-def processar_movimento_pacman(estado, direcao, passos):
-    r, c = estado["pos_pacman"]
-    eventos = []
-    for _ in range(passos):
-        nova_pos, motivo = mover((r, c), direcao, LABIRINTO, "pacman")
-        if nova_pos == (r, c):
-            eventos.append(f"🚫 Bateu na parede.")
-            break
-        r, c = nova_pos
-        estado["pos_pacman"] = (r, c)
-        
-        celula = LABIRINTO[r][c]
-        if celula == 0 and (r, c) not in estado["pastilhas_comidas"]:
-            estado["pastilhas_comidas"].append((r, c))
-            estado["pontos"] += 10
-            eventos.append("• +10")
-        elif celula == 2 and (r, c) not in estado["pastilhas_comidas"]:
-            estado["pastilhas_comidas"].append((r, c))
-            estado["pontos"] += 50
-            estado["poder_ativo"] = 5
-            eventos.append("🍒 PODER! Fantasmas comestíveis por 5 turnos.")
-            
-        for nome, pos_f in estado["pos_fantasmas"].items():
-            if pos_f == (r, c):
-                if estado["poder_ativo"] > 0:
-                    estado["pontos"] += 200
-                    estado["pos_fantasmas"][nome] = POS_INICIAIS_FANTASMAS[nome]
-                    eventos.append(f"👻 Comeu {nome.upper()}! +200")
-                else:
-                    estado["vidas"] -= 1
-                    estado["pos_pacman"] = POS_INICIAL_PACMAN
-                    eventos.append(f"💀 {nome.upper()} pegou você! Vidas: {estado['vidas']}")
-                    if estado["vidas"] <= 0:
-                        estado["fase"] = "derrota"
-                    r, c = estado["pos_pacman"]
-                    break
-                    
+
+def _pacman_morre(estado, nome, eventos):
+    estado["vidas"] -= 1
+    estado["pos_pacman"] = POS_INICIAL_PACMAN
+    if RESETAR_FANTASMAS_NA_MORTE:
+        estado["pos_fantasmas"] = dict(POS_INICIAIS_FANTASMAS)
+    eventos.append(f"💀 {NOMES_FANTASMAS[nome]} pegou o Pac-Man! Vidas: {max(estado['vidas'], 0)}")
+    if estado["vidas"] <= 0:
+        estado["vidas"] = 0
+        estado["fase"] = "derrota"
+
+
+def _resolver_encontro(estado, nome, eventos):
+    """Pac-Man e fantasma na mesma casa. Retorna True se o Pac-Man morreu."""
     if estado["poder_ativo"] > 0:
-        estado["poder_ativo"] -= 1
+        estado["pontos"] += PONTOS_FANTASMA
+        estado["pos_fantasmas"][nome] = POS_INICIAIS_FANTASMAS[nome]
+        eventos.append(f"👻 {NOMES_FANTASMAS[nome]} foi comido! +{PONTOS_FANTASMA}")
+        return False
+    _pacman_morre(estado, nome, eventos)
+    return True
+
+
+def processar_movimento_pacman(estado, direcao, passos):
+    """Move o Pac-Man. Retorna False (sem alterar nada) se o movimento for inválido
+    já no primeiro passo; nesse caso o jogador pode escolher outra direção."""
+    pos = estado["pos_pacman"]
+    eventos = []
+    andou = 0
+    pastilhas = 0
+
+    for _ in range(passos):
+        nova_pos, motivo = mover(pos, direcao, LABIRINTO, "pacman")
+        if motivo == "parede":
+            eventos.append("🚫 Bateu na parede.")
+            break
+        if motivo == "porta":
+            eventos.append("🚪 A porta da casa dos fantasmas está fechada para o Pac-Man.")
+            break
+
+        pos = nova_pos
+        andou += 1
+        estado["pos_pacman"] = pos
+
+        # 1) Coleta
+        celula = LABIRINTO[pos[0]][pos[1]]
+        if celula in (0, 2) and pos not in estado["pastilhas_comidas"]:
+            estado["pastilhas_comidas"].add(pos)
+            if celula == 0:
+                estado["pontos"] += PONTOS_PASTILHA
+                pastilhas += 1
+            else:
+                estado["pontos"] += PONTOS_SUPER
+                estado["poder_ativo"] = PODER_RODADAS
+                eventos.append(
+                    f"🍒 PODER! Fantasmas comestíveis por {PODER_RODADAS} rodadas. +{PONTOS_SUPER}"
+                )
+
+        # 2) Colisão (no máximo UMA morte por passo, mesmo com fantasmas empilhados)
+        morreu = False
+        for nome in [n for n, p in estado["pos_fantasmas"].items() if p == pos]:
+            if _resolver_encontro(estado, nome, eventos):
+                morreu = True
+                break
+        if morreu:
+            break  # a jogada termina na morte (não continua a partir do ponto de respawn)
+
+        # 3) Vitória
+        if estado["pastilhas_comidas"] >= TODAS_PASTILHAS:
+            estado["fase"] = "vitoria"
+            eventos.append("🏆 Todas as pastilhas foram comidas!")
+            break
+
+    if andou == 0:
+        estado["ultimo_evento"] = (
+            (eventos[0] if eventos else "Movimento inválido.") + " Escolha outra direção."
+        )
+        return False
+
+    if pastilhas:
+        eventos.insert(0, f"• {pastilhas} pastilha(s) +{pastilhas * PONTOS_PASTILHA}")
     estado["ultimo_evento"] = " | ".join(eventos) if eventos else "Pac-Man moveu."
-    estado["turno"] = "fantasmas"
+    return True
+
 
 def processar_movimento_fantasma(estado, nome, direcao, passos):
-    r, c = estado["pos_fantasmas"][nome]
+    """Move um fantasma. Retorna False (sem alterar nada) se o movimento for inválido
+    já no primeiro passo."""
+    pos = estado["pos_fantasmas"][nome]
     eventos = []
+    andou = 0
+    rotulo = NOMES_FANTASMAS[nome]
+
     for _ in range(passos):
-        nova_pos, motivo = mover((r, c), direcao, LABIRINTO, "fantasma")
-        if nova_pos == (r, c):
-            eventos.append(f"🚫 {nome} bateu na parede.")
+        nova_pos, motivo = mover(pos, direcao, LABIRINTO, "fantasma")
+        if motivo != "ok":
+            eventos.append(f"🚫 {rotulo} bateu na parede.")
             break
-        r, c = nova_pos
-        estado["pos_fantasmas"][nome] = (r, c)
-        if (r, c) == estado["pos_pacman"]:
-            if estado["poder_ativo"] > 0:
-                estado["pontos"] += 200
-                estado["pos_fantasmas"][nome] = POS_INICIAIS_FANTASMAS[nome]
-                eventos.append(f"👻 {nome} foi comido! +200")
-            else:
-                estado["vidas"] -= 1
-                estado["pos_pacman"] = POS_INICIAL_PACMAN
-                eventos.append(f"💀 {nome} pegou o Pac-Man! Vidas: {estado['vidas']}")
-                if estado["vidas"] <= 0:
-                    estado["fase"] = "derrota"
-            break
-            
-    if estado["poder_ativo"] > 0:
-        estado["poder_ativo"] -= 1
-    estado["ultimo_evento"] = " | ".join(eventos) if eventos else f"{nome} moveu."
-    estado["turno"] = "pacman"
-    estado["dado_cor"] = None
-    estado["dado_mov"] = None
+
+        pos = nova_pos
+        andou += 1
+        estado["pos_fantasmas"][nome] = pos
+
+        if pos == estado["pos_pacman"]:
+            _resolver_encontro(estado, nome, eventos)
+            break  # comido ou matou: a jogada deste fantasma termina aqui
+
+    if andou == 0:
+        estado["ultimo_evento"] = (
+            (eventos[0] if eventos else "Movimento inválido.") + " Escolha outra direção."
+        )
+        return False
+
+    estado["ultimo_evento"] = " | ".join(eventos) if eventos else f"{rotulo} moveu."
+    return True
+
+
+def _finalizar_jogada(sala, papel):
+    """Passa o turno e zera os dados. O poder só decai ao fim de cada rodada completa."""
+    sala["dado_pacman"] = None
+    sala["dado_cor"] = None
+    sala["dado_mov"] = None
+    if sala["fase"] != "jogando":
+        return
+    if papel == "fantasmas":
+        sala["poder_ativo"] = max(0, sala["poder_ativo"] - 1)
+        sala["turno"] = "pacman"
+    else:
+        sala["turno"] = "fantasmas"
+
+
+def aplicar_acao(sala, papel, token, acao, valor=None):
+    """Valida e executa UMA ação, sempre contra o estado ATUAL do servidor.
+    Chamar com LOCK adquirido. Retorna (ok, mensagem_de_erro)."""
+    if sala is None:
+        return False, "Sala não encontrada."
+    if sala["donos"].get(papel, {}).get("token") != token:
+        return False, "Você não controla este papel nesta sala."
+    if sala["fase"] != "jogando":
+        return False, "A partida já terminou."
+    if sala["turno"] != papel:
+        return False, "Não é o seu turno."
+
+    if papel == "pacman":
+        if acao == "rolar":
+            if sala["dado_pacman"] is not None:
+                return False, "O dado já foi rolado neste turno."
+            sala["dado_pacman"] = random.randint(1, 6)
+            sala["ultimo_evento"] = f"🎲 Pac-Man tirou {sala['dado_pacman']}."
+        elif acao == "mover":
+            if sala["dado_pacman"] is None:
+                return False, "Role o dado primeiro."
+            if valor not in DIRECOES:
+                return False, "Direção inválida."
+            if not processar_movimento_pacman(sala, valor, sala["dado_pacman"]):
+                return False, sala["ultimo_evento"]
+            _finalizar_jogada(sala, papel)
+        else:
+            return False, "Ação inválida."
+
+    else:  # fantasmas
+        if acao == "rolar_cor":
+            if sala["dado_cor"] is not None:
+                return False, "O dado de cor já foi rolado."
+            sala["dado_cor"] = random.choice(list(POS_INICIAIS_FANTASMAS.keys()))
+            sala["ultimo_evento"] = f"🎲 O dado escolheu {NOMES_FANTASMAS[sala['dado_cor']]}."
+        elif acao == "rolar_mov":
+            if sala["dado_cor"] is None:
+                return False, "Role o dado de cor primeiro."
+            if sala["dado_mov"] is not None:
+                return False, "O dado de movimento já foi rolado."
+            sala["dado_mov"] = random.randint(1, 6)
+            sala["ultimo_evento"] = f"🎲 Movimento sorteado: {sala['dado_mov']}."
+        elif acao == "mover":
+            if sala["dado_cor"] is None or sala["dado_mov"] is None:
+                return False, "Role os dois dados primeiro."
+            if valor not in DIRECOES:
+                return False, "Direção inválida."
+            if not processar_movimento_fantasma(sala, sala["dado_cor"], valor, sala["dado_mov"]):
+                return False, sala["ultimo_evento"]
+            _finalizar_jogada(sala, papel)
+        else:
+            return False, "Ação inválida."
+
+    tocar(sala)
+    return True, None
+
 
 # =====================================
 # RENDERIZAÇÃO DO TABULEIRO (HTML/JS)
 # =====================================
-def renderizar_tabuleiro(estado, papel):
-    pacman_pos = f"{estado['pos_pacman'][0]},{estado['pos_pacman'][1]}"
-    fantasmas = {nome: f"{pos[0]},{pos[1]}" for nome, pos in estado["pos_fantasmas"].items()}
-    comidas = [f"{r},{c}" for r, c in estado["pastilhas_comidas"]]
-    poder = estado["poder_ativo"] > 0
+TEMPLATE_HTML = """
+<style>
+  :root { --cell: 28px; }
+  html, body { margin: 0; background: #000; }
+  body { display: flex; justify-content: center; }
+  #grid {
+    display: grid;
+    grid-template-columns: repeat(__COLUNAS__, minmax(0, 1fr));
+    aspect-ratio: __COLUNAS__ / __LINHAS__;
+    width: 100%;
+    max-width: 800px;
+    margin: auto;
+  }
+  .cell {
+    position: relative; aspect-ratio: 1 / 1; overflow: hidden;
+    user-select: none; background: #000;
+  }
+  .parede { background: #1a1aff; border: 1px solid #0000aa; border-radius: 2px; box-sizing: border-box; }
+  .spr { background-repeat: no-repeat; background-position: center; background-size: contain; image-rendering: pixelated; }
+  .item { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+  .personagem { width: 90%; height: 90%; filter: drop-shadow(0 0 3px rgba(0,0,0,0.8)); }
+  .pacman { animation: girar 0.3s linear infinite; }
+  @keyframes girar {
+    from { transform: translate(-50%, -50%) rotate(0deg); }
+    to   { transform: translate(-50%, -50%) rotate(360deg); }
+  }
+  .comestivel { filter: sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(0.7); }
+  .poder-ativo { box-shadow: inset 0 0 10px rgba(255, 100, 100, 0.8); }
+  .pastilha { width: 40%; height: 40%; }
+  .superpastilha { width: 70%; height: 70%; }
+  .pastilha-css { width: 22%; height: 22%; border-radius: 50%; background: #ffb8ae; }
+  .superpastilha-css { width: 55%; height: 55%; border-radius: 50%; background: #ffb8ae;
+                       animation: pulsa 0.8s ease-in-out infinite alternate; }
+  @keyframes pulsa { from { opacity: 0.45; } to { opacity: 1; } }
+  .porta { width: 100%; height: 50%; }
+  .porta-css { width: 100%; height: 20%; background: #ffb8de; }
+  .emoji { display: flex; align-items: center; justify-content: center;
+           font-size: calc(var(--cell) * 0.75); line-height: 1; }
+__CSS_SPRITES__
+</style>
+<div id="grid"></div>
+<script>
+  const data = __PAYLOAD__;
+  const grid = document.getElementById("grid");
+  const comidas = new Set(data.comidas);
+  const tem = new Set(data.sprites);
+  const EMOJI = {
+    pacman: "🟡", fantasmavermelho: "🔴", fantasmaazul: "🔵",
+    fantasmaverde: "🟢", fantasmabranco: "⚪"
+  };
 
-    payload = json.dumps({
-        "labirinto": LABIRINTO,
-        "pacman": pacman_pos,
-        "fantasmas": fantasmas,
-        "comidas": comidas,
-        "poder": poder,
-        "imgs": {
-            "pacman": PACMAN_B64,
-            "fantasmavermelho": F_VERMELHO_B64,
-            "fantasmaazul": F_AZUL_B64,
-            "fantasmaverde": F_VERDE_B64,
-            "fantasmabranco": F_BRANCO_B64,
-            "cereja": CEREJA_B64,
-            "porta": PORTA_B64,
-            "pastilha": PASTILHA_B64,
-            "superpastilha": SUPER_PASTILHA_B64,
-        },
-    })
+  function sprite(nome, classes) {
+    const el = document.createElement("div");
+    el.className = "spr item " + classes;
+    if (tem.has(nome)) {
+      el.classList.add("spr-" + nome);
+    } else {
+      el.classList.add("emoji");
+      el.textContent = EMOJI[nome] || "?";
+    }
+    return el;
+  }
 
-    html = f"""
-    <style>
-        body {{ margin: 0; background: #000; display: flex; justify-content: center; }}
-        /* Força as células a serem quadradas */
-        .grid {{
-            display: grid;
-            grid-template-columns: repeat({COLUNAS}, 1fr);
-            /* O aspect-ratio garante que a altura seja proporcional à largura */
-            aspect-ratio: {COLUNAS} / {LINHAS};
-            width: 100%;
-            max-width: 800px; 
-            margin: auto;
-        }}
-        .cell {{
-            display: flex; align-items: center; justify-content: center;
-            user-select: none; position: relative;
-            /* Força o quadrado */
-            aspect-ratio: 1 / 1;
-        }}
-        .parede {{ background: #1a1aff; border-radius: 2px; border: 1px solid #0000aa; }}
-        .corredor {{ background: #000; }}
-        
-        .personagem {{
-            width: 90%; height: 90%;
-            object-fit: contain;
-            position: absolute;
-            top: 50%; left: 50%;
-            transform: translate(-50%, -50%);
-            filter: drop-shadow(0 0 3px rgba(0,0,0,0.8));
-        }}
-        .pacman-img {{ animation: girar 0.3s linear infinite; }}
-        @keyframes girar {{
-            from {{ transform: translate(-50%, -50%) rotate(0deg); }}
-            to {{ transform: translate(-50%, -50%) rotate(360deg); }}
-        }}
-        .fantasma-img {{ filter: drop-shadow(0 0 2px rgba(0,0,0,0.9)); }}
-        .fantasma-comestivel {{ filter: sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(0.7); }}
-        .poder-ativo {{ box-shadow: inset 0 0 10px rgba(255, 100, 100, 0.8); }}
-    </style>
-    <div id="raiz" style="width:100%; display:flex; justify-content:center;">
-        <div id="grid" class="grid"></div>
-    </div>
-    <script>
-        const data = {payload};
-        const grid = document.getElementById("grid");
-        for (let r = 0; r < data.labirinto.length; r++) {{
-            for (let c = 0; c < data.labirinto[r].length; c++) {{
-                const cell = document.createElement("div");
-                cell.className = "cell";
-                const tipo = data.labirinto[r][c];
-                const key = r + "," + c;
+  function forma(classes) {
+    const el = document.createElement("div");
+    el.className = "item " + classes;
+    return el;
+  }
 
-                if (tipo === 1) {{
-                    cell.classList.add("parede");
-                }} else {{
-                    cell.classList.add("corredor");
-                }}
+  const frag = document.createDocumentFragment();
+  for (let r = 0; r < data.labirinto.length; r++) {
+    for (let c = 0; c < data.labirinto[r].length; c++) {
+      const cell = document.createElement("div");
+      cell.className = "cell";
+      const tipo = data.labirinto[r][c];
+      const key = r + "," + c;
 
-                if (tipo === 0 && !data.comidas.includes(key) && data.imgs.pastilha) {{
-                    const img = document.createElement("img");
-                    img.src = "data:image/png;base64," + data.imgs.pastilha;
-                    img.style.width = "40%"; img.style.height = "40%";
-                    img.style.objectFit = "contain";
-                    cell.appendChild(img);
-                }} else if (tipo === 2 && !data.comidas.includes(key) && data.imgs.superpastilha) {{
-                    const img = document.createElement("img");
-                    img.src = "data:image/png;base64," + data.imgs.superpastilha;
-                    img.style.width = "70%"; img.style.height = "70%";
-                    img.style.objectFit = "contain";
-                    cell.appendChild(img);
-                }} else if (tipo === 9 && data.imgs.porta) {{
-                    const img = document.createElement("img");
-                    img.src = "data:image/png;base64," + data.imgs.porta;
-                    img.className = "personagem";
-                    cell.appendChild(img);
-                }}
+      if (tipo === 1) {
+        cell.classList.add("parede");
+      } else if (tipo === 0 && !comidas.has(key)) {
+        cell.appendChild(tem.has("pastilha") ? sprite("pastilha", "pastilha") : forma("pastilha-css"));
+      } else if (tipo === 2 && !comidas.has(key)) {
+        cell.appendChild(tem.has("superpastilha") ? sprite("superpastilha", "superpastilha") : forma("superpastilha-css"));
+      } else if (tipo === 9) {
+        cell.appendChild(tem.has("porta") ? sprite("porta", "porta") : forma("porta-css"));
+      }
 
-                if (data.pacman === key && data.imgs.pacman) {{
-                    const img = document.createElement("img");
-                    img.src = "data:image/png;base64," + data.imgs.pacman;
-                    img.className = "personagem pacman-img";
-                    cell.appendChild(img);
-                }}
+      if (data.pacman === key) {
+        cell.appendChild(sprite("pacman", "personagem pacman"));
+      }
 
-                for (const [nome, pos] of Object.entries(data.fantasmas)) {{
-                    if (pos === key && data.imgs[nome]) {{
-                        const img = document.createElement("img");
-                        img.src = "data:image/png;base64," + data.imgs[nome];
-                        img.className = "personagem fantasma-img";
-                        if (data.poder) {{
-                            img.classList.add("fantasma-comestivel");
-                            cell.classList.add("poder-ativo");
-                        }}
-                        cell.appendChild(img);
-                    }}
-                }}
+      for (const [nome, pos] of Object.entries(data.fantasmas)) {
+        if (pos === key) {
+          const el = sprite(nome, "personagem");
+          if (data.poder) {
+            el.classList.add("comestivel");
+            cell.classList.add("poder-ativo");
+          }
+          cell.appendChild(el);
+        }
+      }
+      frag.appendChild(cell);
+    }
+  }
+  grid.appendChild(frag);
 
-                grid.appendChild(cell);
-            }}
-        }}
-    </script>
-    """
-    # Aumentamos a altura do iframe para o labirinto caber inteiro
+  function ajustar() {
+    document.documentElement.style.setProperty("--cell", (grid.clientWidth / data.labirinto[0].length) + "px");
+  }
+  window.addEventListener("resize", ajustar);
+  ajustar();
+</script>
+"""
+
+
+def renderizar_tabuleiro(estado):
+    imgs = obter_imagens()
+    sprites_ok = [k for k, v in imgs.items() if v]
+
+    # Cada imagem entra UMA vez no CSS (antes: repetida em cada <img>, centenas de vezes).
+    css_sprites = "\n".join(
+        f"  .spr-{k} {{ background-image: url(data:image/png;base64,{imgs[k]}); }}"
+        for k in sprites_ok
+    )
+
+    payload = json.dumps(
+        {
+            "labirinto": LABIRINTO,
+            "pacman": f"{estado['pos_pacman'][0]},{estado['pos_pacman'][1]}",
+            "fantasmas": {n: f"{p[0]},{p[1]}" for n, p in estado["pos_fantasmas"].items()},
+            "comidas": [f"{r},{c}" for r, c in estado["pastilhas_comidas"]],
+            "poder": estado["poder_ativo"] > 0,
+            "sprites": sprites_ok,
+        }
+    ).replace("</", "<\\/")  # nunca permite fechar a tag <script> por dentro do JSON
+
+    html = (
+        TEMPLATE_HTML.replace("__COLUNAS__", str(COLUNAS))
+        .replace("__LINHAS__", str(LINHAS))
+        .replace("__CSS_SPRITES__", css_sprites)
+        .replace("__PAYLOAD__", payload)
+    )
     components.html(html, height=900, scrolling=False)
+
+
+# =====================================
+# CALLBACKS (rodam ANTES do rerun, com o estado real do servidor)
+# =====================================
+def cb_acao(codigo, papel, token, acao, valor=None):
+    with LOCK:
+        ok, msg = aplicar_acao(SALAS.get(codigo), papel, token, acao, valor)
+    if not ok:
+        st.session_state["aviso"] = msg
+
+
+def cb_reiniciar(codigo, papel, token):
+    with LOCK:
+        sala = SALAS.get(codigo)
+        if sala is None or sala["donos"].get(papel, {}).get("token") != token:
+            st.session_state["aviso"] = "Você não controla este papel nesta sala."
+            return
+        reiniciar_sala(codigo)
+    st.session_state["conf_reset"] = False
+
 
 # =====================================
 # INTERFACE PRINCIPAL
@@ -377,139 +679,175 @@ def renderizar_tabuleiro(estado, papel):
 st.title("🟡 Pac-Man Tabuleiro")
 st.markdown("Jogo por turnos • Jogador 1: Pac-Man • Jogador 2: Fantasmas")
 
-st.session_state.setdefault("papel", "pacman")
-st.session_state.setdefault("codigo_sala", "TESTE01")
+# Sala e papel sobrevivem ao F5 via parâmetros da URL.
+st.session_state.setdefault("token", uuid.uuid4().hex)
+st.session_state.setdefault("input_sala", st.query_params.get("sala", "TESTE01"))
+_papel_url = st.query_params.get("papel", "pacman")
+st.session_state.setdefault("input_papel", _papel_url if _papel_url in PAPEIS else "pacman")
 
 with st.sidebar:
     st.header("⚙️ Configuração")
-    st.session_state["codigo_sala"] = st.text_input("Código da Sala:", value=st.session_state["codigo_sala"])
-    st.session_state["papel"] = st.radio(
+    st.text_input("Código da Sala:", key="input_sala", max_chars=20)
+    st.radio(
         "Seu Papel:",
-        ("pacman", "fantasmas"),
-        format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas"
+        PAPEIS,
+        key="input_papel",
+        format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas",
     )
-    st.caption("Abra duas abas do navegador com o mesmo código para jogar.")
+    st.caption("Abra duas abas (ou dois aparelhos) com o mesmo código, cada um com um papel.")
 
-codigo = st.session_state["codigo_sala"]
-papel = st.session_state["papel"]
+    faltando = [k for k, v in obter_imagens().items() if not v]
+    if faltando:
+        st.warning("Assets não encontrados (usando emojis no lugar): " + ", ".join(faltando))
 
+codigo = normalizar_codigo(st.session_state["input_sala"])
+papel = st.session_state["input_papel"]
+token = st.session_state["token"]
+
+if codigo is None:
+    st.error("Código de sala inválido. Use de 3 a 20 caracteres: letras, números, '-' ou '_'.")
+    st.stop()
+
+if st.query_params.get("sala") != codigo:
+    st.query_params["sala"] = codigo
+if st.query_params.get("papel") != papel:
+    st.query_params["papel"] = papel
+
+estado = None
+pode_jogar = False
 with LOCK:
-    estado = copy.deepcopy(garantir_sala(codigo))
+    sala_ref = garantir_sala(codigo)
+    if sala_ref is not None:
+        pode_jogar = reivindicar_papel(sala_ref, papel, token)
+        estado = copy.deepcopy(sala_ref)
 
-renderizar_tabuleiro(estado, papel)
+if estado is None:
+    st.error("O servidor atingiu o limite de salas simultâneas. Tente novamente mais tarde.")
+    st.stop()
+
+# Atualização automática: detecta jogadas do outro jogador sem precisar clicar em nada.
+if vigiar_sala is not None:
+    vigiar_sala(codigo, papel, token, estado["versao"], pode_jogar)
+
+outro_papel = "fantasmas" if papel == "pacman" else "pacman"
+_dono_outro = estado["donos"].get(outro_papel)
+_outro_online = _dono_outro is not None and (time.time() - _dono_outro["visto"]) <= PRESENCA_TIMEOUT
+with st.sidebar:
+    st.caption("🟢 Oponente conectado" if _outro_online else "⚪ Aguardando oponente entrar na sala")
+
+renderizar_tabuleiro(estado)
 
 # Status
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("⭐ Pontos", estado["pontos"])
 c2.metric("❤️ Vidas", estado["vidas"])
-c3.metric("⚡ Poder", estado["poder_ativo"])
+c3.metric("⚡ Poder (rodadas)", estado["poder_ativo"])
 c4.metric("🎲 Turno", "Pac-Man" if estado["turno"] == "pacman" else "Fantasmas")
+st.caption(f"Pastilhas: {len(estado['pastilhas_comidas'])}/{TOTAL_PASTILHAS}")
 
 st.info(estado["ultimo_evento"])
 
+aviso = st.session_state.pop("aviso", None)
+if aviso:
+    st.warning(aviso)
+
+# Reinício da partida (com confirmação durante o jogo)
+with st.sidebar:
+    st.divider()
+    if pode_jogar:
+        confirmar = st.checkbox("Confirmo reiniciar a partida", key="conf_reset")
+        st.button(
+            "🔄 Reiniciar Jogo",
+            key="btn_reiniciar",
+            disabled=not confirmar,
+            on_click=cb_reiniciar,
+            args=(codigo, papel, token),
+        )
+
 if estado["fase"] == "derrota":
-    st.error("💀 O Pac-Man perdeu! Recarregue a página para reiniciar.")
-    st.stop()
+    st.error("💀 O Pac-Man perdeu!")
 elif estado["fase"] == "vitoria":
-    st.success("🏆 O Pac-Man venceu! Recarregue a página para reiniciar.")
+    st.success("🏆 O Pac-Man venceu!")
+
+if estado["fase"] != "jogando":
+    if pode_jogar:
+        st.button(
+            "🔁 Jogar novamente",
+            key="btn_jogar_novamente",
+            on_click=cb_reiniciar,
+            args=(codigo, papel, token),
+        )
     st.stop()
 
 # =====================================
-# CONTROLES DO PAC-MAN
+# CONTROLES
 # =====================================
-if papel == "pacman" and estado["turno"] == "pacman":
-    st.subheader("🟡 Seu turno, Pac-Man!")
-    if st.button("🎲 Rolar Dado de Movimento"):
-        st.session_state["dado_pacman"] = random.randint(1, 6)
-        st.rerun()
-    if "dado_pacman" in st.session_state:
-        passos = st.session_state["dado_pacman"]
-        st.write(f"Você tirou **{passos}**! Escolha a direção:")
-        d1, d2, d3, d4 = st.columns(4)
-        with d1:
-            if st.button("⬆️ Cima"):
-                with LOCK:
-                    processar_movimento_pacman(SALAS[codigo], "cima", passos)
-                    tocar(SALAS[codigo])
-                del st.session_state["dado_pacman"]
-                st.rerun()
-        with d2:
-            if st.button("⬇️ Baixo"):
-                with LOCK:
-                    processar_movimento_pacman(SALAS[codigo], "baixo", passos)
-                    tocar(SALAS[codigo])
-                del st.session_state["dado_pacman"]
-                st.rerun()
-        with d3:
-            if st.button("⬅️ Esquerda"):
-                with LOCK:
-                    processar_movimento_pacman(SALAS[codigo], "esquerda", passos)
-                    tocar(SALAS[codigo])
-                del st.session_state["dado_pacman"]
-                st.rerun()
-        with d4:
-            if st.button("➡️ Direita"):
-                with LOCK:
-                    processar_movimento_pacman(SALAS[codigo], "direita", passos)
-                    tocar(SALAS[codigo])
-                del st.session_state["dado_pacman"]
-                st.rerun()
+if not pode_jogar:
+    st.warning(
+        "Este papel já está sendo usado por outra pessoa nesta sala. "
+        "Escolha o outro papel na barra lateral ou aguarde (o papel é liberado após "
+        f"{PRESENCA_TIMEOUT}s sem atividade)."
+    )
 
-# =====================================
-# CONTROLES DOS FANTASMAS
-# =====================================
+elif papel == "pacman" and estado["turno"] == "pacman":
+    st.subheader("🟡 Seu turno, Pac-Man!")
+    passos = estado["dado_pacman"]
+
+    if passos is None:
+        st.button(
+            "🎲 Rolar Dado de Movimento",
+            key="p_rolar",
+            on_click=cb_acao,
+            args=(codigo, papel, token, "rolar"),
+        )
+    else:
+        st.write(f"Você tirou **{passos}**! Escolha a direção:")
+        colunas = st.columns(4)
+        for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
+            with col:
+                st.button(
+                    rotulo,
+                    key=f"p_{chave}",
+                    on_click=cb_acao,
+                    args=(codigo, papel, token, "mover", chave),
+                )
+
 elif papel == "fantasmas" and estado["turno"] == "fantasmas":
     st.subheader("👻 Seu turno, Fantasmas!")
-    if estado["dado_cor"] is None:
-        if st.button("🎲 Rolar Dado de Cor (escolhe o fantasma)"):
-            with LOCK:
-                SALAS[codigo]["dado_cor"] = random.choice(list(POS_INICIAIS_FANTASMAS.keys()))
-                tocar(SALAS[codigo])
-            st.rerun()
+    cor = estado["dado_cor"]
+
+    if cor is None:
+        st.button(
+            "🎲 Rolar Dado de Cor (escolhe o fantasma)",
+            key="f_rolar_cor",
+            on_click=cb_acao,
+            args=(codigo, papel, token, "rolar_cor"),
+        )
     else:
-        cor = estado["dado_cor"]
-        st.write(f"O dado escolheu: **{cor.upper()}**")
-        if estado["dado_mov"] is None:
-            if st.button("🎲 Rolar Dado de Movimento"):
-                with LOCK:
-                    SALAS[codigo]["dado_mov"] = random.randint(1, 6)
-                    tocar(SALAS[codigo])
-                st.rerun()
+        st.write(f"O dado escolheu: **{NOMES_FANTASMAS[cor].upper()}**")
+        passos = estado["dado_mov"]
+
+        if passos is None:
+            st.button(
+                "🎲 Rolar Dado de Movimento",
+                key="f_rolar_mov",
+                on_click=cb_acao,
+                args=(codigo, papel, token, "rolar_mov"),
+            )
         else:
-            passos = estado["dado_mov"]
             st.write(f"Movimento sorteado: **{passos}** casas. Escolha a direção:")
-            f1, f2, f3, f4 = st.columns(4)
-            with f1:
-                if st.button("⬆️ Cima", key="f_cima"):
-                    with LOCK:
-                        processar_movimento_fantasma(SALAS[codigo], cor, "cima", passos)
-                        tocar(SALAS[codigo])
-                    st.rerun()
-            with f2:
-                if st.button("⬇️ Baixo", key="f_baixo"):
-                    with LOCK:
-                        processar_movimento_fantasma(SALAS[codigo], cor, "baixo", passos)
-                        tocar(SALAS[codigo])
-                    st.rerun()
-            with f3:
-                if st.button("⬅️ Esquerda", key="f_esq"):
-                    with LOCK:
-                        processar_movimento_fantasma(SALAS[codigo], cor, "esquerda", passos)
-                        tocar(SALAS[codigo])
-                    st.rerun()
-            with f4:
-                if st.button("➡️ Direita", key="f_dir"):
-                    with LOCK:
-                        processar_movimento_fantasma(SALAS[codigo], cor, "direita", passos)
-                        tocar(SALAS[codigo])
-                    st.rerun()
+            colunas = st.columns(4)
+            for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
+                with col:
+                    st.button(
+                        rotulo,
+                        key=f"f_{chave}",
+                        on_click=cb_acao,
+                        args=(codigo, papel, token, "mover", chave),
+                    )
 
-elif estado["turno"] != papel:
+else:
     st.info(f"⏳ Aguardando o turno do outro jogador... (Turno atual: {estado['turno'].upper()})")
-    if st.button("🔄 Atualizar"):
-        st.rerun()
 
-if st.button("🔄 Reiniciar Jogo"):
-    with LOCK:
-        SALAS[codigo] = nova_sala()
-    st.rerun()
+# Atualização manual (útil se o Streamlit for mais antigo que 1.37 ou a rede oscilar)
+st.button("🔄 Atualizar", key="btn_atualizar")
