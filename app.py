@@ -351,12 +351,15 @@ def _resolver_encontro(estado, nome, eventos):
 
 
 def processar_movimento_pacman(estado, direcao, passos):
-    """Move o Pac-Man. Retorna False (sem alterar nada) se o movimento for inválido
-    já no primeiro passo; nesse caso o jogador pode escolher outra direção."""
+    """Move o Pac-Man até 'passos' casas.
+    Retorna None (sem alterar nada) se já o primeiro passo for inválido; senão retorna
+    (casas_andadas, encerrar). 'encerrar' = True quando a jogada acaba de vez (morte/vitória),
+    mesmo que sobrem passos. Bater na parede NÃO encerra: os passos restantes continuam."""
     pos = estado["pos_pacman"]
     eventos = []
     andou = 0
     pastilhas = 0
+    encerrar = False
 
     for _ in range(passos):
         nova_pos, motivo = mover(pos, direcao, LABIRINTO, "pacman")
@@ -392,32 +395,35 @@ def processar_movimento_pacman(estado, direcao, passos):
                 morreu = True
                 break
         if morreu:
-            break  # a jogada termina na morte (não continua a partir do ponto de respawn)
+            encerrar = True  # a jogada termina na morte (não continua a partir do respawn)
+            break
 
         # 3) Vitória
         if estado["pastilhas_comidas"] >= TODAS_PASTILHAS:
             estado["fase"] = "vitoria"
             eventos.append("🏆 Todas as pastilhas foram comidas!")
+            encerrar = True
             break
 
     if andou == 0:
         estado["ultimo_evento"] = (
             (eventos[0] if eventos else "Movimento inválido.") + " Escolha outra direção."
         )
-        return False
+        return None
 
     if pastilhas:
         eventos.insert(0, f"• {pastilhas} pastilha(s) +{pastilhas * PONTOS_PASTILHA}")
     estado["ultimo_evento"] = " | ".join(eventos) if eventos else "Pac-Man moveu."
-    return True
+    return andou, encerrar
 
 
 def processar_movimento_fantasma(estado, nome, direcao, passos):
-    """Move um fantasma. Retorna False (sem alterar nada) se o movimento for inválido
-    já no primeiro passo."""
+    """Move um fantasma até 'passos' casas. Mesmo contrato do Pac-Man: None se inválido
+    no primeiro passo; senão (casas_andadas, encerrar). Parede NÃO encerra a jogada."""
     pos = estado["pos_fantasmas"][nome]
     eventos = []
     andou = 0
+    encerrar = False
     rotulo = NOMES_FANTASMAS[nome]
 
     for _ in range(passos):
@@ -432,16 +438,17 @@ def processar_movimento_fantasma(estado, nome, direcao, passos):
 
         if pos == estado["pos_pacman"]:
             _resolver_encontro(estado, nome, eventos)
-            break  # comido ou matou: a jogada deste fantasma termina aqui
+            encerrar = True  # comido ou matou: a jogada deste fantasma termina aqui
+            break
 
     if andou == 0:
         estado["ultimo_evento"] = (
             (eventos[0] if eventos else "Movimento inválido.") + " Escolha outra direção."
         )
-        return False
+        return None
 
     estado["ultimo_evento"] = " | ".join(eventos) if eventos else f"{rotulo} moveu."
-    return True
+    return andou, encerrar
 
 
 def _finalizar_jogada(sala, papel):
@@ -456,6 +463,17 @@ def _finalizar_jogada(sala, papel):
         sala["turno"] = "pacman"
     else:
         sala["turno"] = "fantasmas"
+
+
+def _concluir_movimento(sala, papel, chave_dado, andou, encerrar):
+    """Desconta os passos usados. Se sobraram passos (bateu na parede) e a jogada não foi
+    encerrada, o turno continua com os passos restantes; senão passa o turno."""
+    restantes = sala[chave_dado] - andou
+    if encerrar or restantes <= 0 or sala["fase"] != "jogando":
+        _finalizar_jogada(sala, papel)
+    else:
+        sala[chave_dado] = restantes
+        sala["ultimo_evento"] += f" | ↪️ Restam {restantes} passo(s): escolha outra direção."
 
 
 def aplicar_acao(sala, papel, token, acao, valor=None):
@@ -481,9 +499,10 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
                 return False, "Role o dado primeiro."
             if valor not in DIRECOES:
                 return False, "Direção inválida."
-            if not processar_movimento_pacman(sala, valor, sala["dado_pacman"]):
+            resultado = processar_movimento_pacman(sala, valor, sala["dado_pacman"])
+            if resultado is None:
                 return False, sala["ultimo_evento"]
-            _finalizar_jogada(sala, papel)
+            _concluir_movimento(sala, papel, "dado_pacman", *resultado)
         else:
             return False, "Ação inválida."
 
@@ -505,9 +524,10 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
                 return False, "Role os dois dados primeiro."
             if valor not in DIRECOES:
                 return False, "Direção inválida."
-            if not processar_movimento_fantasma(sala, sala["dado_cor"], valor, sala["dado_mov"]):
+            resultado = processar_movimento_fantasma(sala, sala["dado_cor"], valor, sala["dado_mov"])
+            if resultado is None:
                 return False, sala["ultimo_evento"]
-            _finalizar_jogada(sala, papel)
+            _concluir_movimento(sala, papel, "dado_mov", *resultado)
         else:
             return False, "Ação inválida."
 
@@ -811,7 +831,7 @@ elif papel == "pacman" and estado["turno"] == "pacman":
             args=(codigo, papel, token, "rolar"),
         )
     else:
-        st.write(f"Você tirou **{passos}**! Escolha a direção:")
+        st.write(f"Passos disponíveis: **{passos}**. Escolha a direção:")
         colunas = st.columns(4)
         for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
             with col:
@@ -845,7 +865,7 @@ elif papel == "fantasmas" and estado["turno"] == "fantasmas":
                 args=(codigo, papel, token, "rolar_mov"),
             )
         else:
-            st.write(f"Movimento sorteado: **{passos}** casas. Escolha a direção:")
+            st.write(f"Passos disponíveis: **{passos}**. Escolha a direção:")
             colunas = st.columns(4)
             for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
                 with col:
