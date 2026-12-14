@@ -188,7 +188,7 @@ def obter_imagens():
 # =====================================
 # Aumente SCHEMA_SALA sempre que mudar o formato do dicionário da sala: o cache
 # (@st.cache_resource) sobrevive a atualizações de código e manteria salas antigas.
-SCHEMA_SALA = 2
+SCHEMA_SALA = 3
 
 
 @st.cache_resource
@@ -223,6 +223,7 @@ def nova_sala():
         "dado_cor": None,
         "dado_mov": None,
         "ultimo_evento": "Pac-Man começa! Role o dado.",
+        "log_jogada": [],      # eventos de cada passo da jogada atual
         "fase": "jogando",
         "donos": {},           # papel -> {"token": str, "visto": timestamp}
         "ultimo_acesso": time.time(),
@@ -326,6 +327,11 @@ def mover(pos, direcao, labirinto, personagem):
     if labirinto[nr][nc] == 9 and personagem == "pacman":
         return pos, "porta"
     return (nr, nc), "ok"
+
+
+def direcoes_validas(pos, personagem):
+    """Direções em que um passo é possível a partir de 'pos' (usado para habilitar botões)."""
+    return [d for d in DIRECOES if mover(pos, d, LABIRINTO, personagem)[1] == "ok"]
 
 
 def _pacman_morre(estado, nome, eventos):
@@ -473,7 +479,22 @@ def _concluir_movimento(sala, papel, chave_dado, andou, encerrar):
         _finalizar_jogada(sala, papel)
     else:
         sala[chave_dado] = restantes
-        sala["ultimo_evento"] += f" | ↪️ Restam {restantes} passo(s): escolha outra direção."
+        sala["ultimo_evento"] += f" ➜ ↪️ Restam {restantes} passo(s): escolha a próxima direção."
+
+
+def _executar_passo(sala, papel, chave_dado, processar):
+    """Executa UM passo (uma casa). Se for inválido (parede/porta), nada muda: os passos
+    continuam disponíveis e o jogador escolhe outra direção."""
+    anterior = sala["ultimo_evento"]
+    resultado = processar()
+    if resultado is None:
+        aviso = sala["ultimo_evento"]
+        sala["ultimo_evento"] = anterior
+        return False, aviso
+    sala["log_jogada"].append(sala["ultimo_evento"])
+    sala["ultimo_evento"] = " ➜ ".join(sala["log_jogada"])
+    _concluir_movimento(sala, papel, chave_dado, *resultado)
+    return True, None
 
 
 def aplicar_acao(sala, papel, token, acao, valor=None):
@@ -494,15 +515,17 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
                 return False, "O dado já foi rolado neste turno."
             sala["dado_pacman"] = random.randint(1, 6)
             sala["ultimo_evento"] = f"🎲 Pac-Man tirou {sala['dado_pacman']}."
+            sala["log_jogada"] = [sala["ultimo_evento"]]
         elif acao == "mover":
             if sala["dado_pacman"] is None:
                 return False, "Role o dado primeiro."
             if valor not in DIRECOES:
                 return False, "Direção inválida."
-            resultado = processar_movimento_pacman(sala, valor, sala["dado_pacman"])
-            if resultado is None:
-                return False, sala["ultimo_evento"]
-            _concluir_movimento(sala, papel, "dado_pacman", *resultado)
+            ok, msg = _executar_passo(
+                sala, papel, "dado_pacman", lambda: processar_movimento_pacman(sala, valor, 1)
+            )
+            if not ok:
+                return False, msg
         else:
             return False, "Ação inválida."
 
@@ -512,22 +535,26 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
                 return False, "O dado de cor já foi rolado."
             sala["dado_cor"] = random.choice(list(POS_INICIAIS_FANTASMAS.keys()))
             sala["ultimo_evento"] = f"🎲 O dado escolheu {NOMES_FANTASMAS[sala['dado_cor']]}."
+            sala["log_jogada"] = [sala["ultimo_evento"]]
         elif acao == "rolar_mov":
             if sala["dado_cor"] is None:
                 return False, "Role o dado de cor primeiro."
             if sala["dado_mov"] is not None:
                 return False, "O dado de movimento já foi rolado."
             sala["dado_mov"] = random.randint(1, 6)
-            sala["ultimo_evento"] = f"🎲 Movimento sorteado: {sala['dado_mov']}."
+            sala["log_jogada"].append(f"🎲 Movimento sorteado: {sala['dado_mov']}.")
+            sala["ultimo_evento"] = " ➜ ".join(sala["log_jogada"])
         elif acao == "mover":
             if sala["dado_cor"] is None or sala["dado_mov"] is None:
                 return False, "Role os dois dados primeiro."
             if valor not in DIRECOES:
                 return False, "Direção inválida."
-            resultado = processar_movimento_fantasma(sala, sala["dado_cor"], valor, sala["dado_mov"])
-            if resultado is None:
-                return False, sala["ultimo_evento"]
-            _concluir_movimento(sala, papel, "dado_mov", *resultado)
+            ok, msg = _executar_passo(
+                sala, papel, "dado_mov",
+                lambda: processar_movimento_fantasma(sala, sala["dado_cor"], valor, 1),
+            )
+            if not ok:
+                return False, msg
         else:
             return False, "Ação inválida."
 
@@ -831,13 +858,15 @@ elif papel == "pacman" and estado["turno"] == "pacman":
             args=(codigo, papel, token, "rolar"),
         )
     else:
-        st.write(f"Passos disponíveis: **{passos}**. Escolha a direção:")
+        st.write(f"Passos restantes: **{passos}** — cada clique move 1 casa. Escolha a direção:")
+        validas = direcoes_validas(estado["pos_pacman"], "pacman")
         colunas = st.columns(4)
         for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
             with col:
                 st.button(
                     rotulo,
                     key=f"p_{chave}",
+                    disabled=chave not in validas,
                     on_click=cb_acao,
                     args=(codigo, papel, token, "mover", chave),
                 )
@@ -865,13 +894,15 @@ elif papel == "fantasmas" and estado["turno"] == "fantasmas":
                 args=(codigo, papel, token, "rolar_mov"),
             )
         else:
-            st.write(f"Passos disponíveis: **{passos}**. Escolha a direção:")
+            st.write(f"Passos restantes: **{passos}** — cada clique move 1 casa. Escolha a direção:")
+            validas = direcoes_validas(estado["pos_fantasmas"][cor], "fantasma")
             colunas = st.columns(4)
             for col, (chave, rotulo) in zip(colunas, ROTULOS_DIRECOES):
                 with col:
                     st.button(
                         rotulo,
                         key=f"f_{chave}",
+                        disabled=chave not in validas,
                         on_click=cb_acao,
                         args=(codigo, papel, token, "mover", chave),
                     )
