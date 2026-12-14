@@ -1,6 +1,6 @@
 """
 Pac-Man Tabuleiro — jogo por turnos para dois jogadores (Streamlit).
-Layout: configuração, status e controles ficam ACIMA do tabuleiro (que ocupa a largura toda).
+Layout: menu (sala/papel/reinício) na barra lateral; status e controles ACIMA do tabuleiro.
 
 Requisitos: streamlit>=1.37 (st.fragment com run_every), Pillow>=9.1 (recomendado).
 Estrutura esperada:
@@ -26,7 +26,9 @@ from PIL import Image
 # =====================================
 # CONFIGURAÇÕES INICIAIS
 # =====================================
-st.set_page_config(page_title="Pac-Man Tabuleiro", page_icon="🟡", layout="wide")
+st.set_page_config(
+    page_title="Pac-Man Tabuleiro", page_icon="🟡", layout="wide", initial_sidebar_state="expanded"
+)
 
 # =====================================
 # TABULEIRO (28x31)
@@ -86,12 +88,12 @@ def _localizar(marcador):
 
 POS_INICIAL_PACMAN = _localizar(5)
 
-# Os 4 fantasmas começam juntos DENTRO da casa (linha 14, entre as paredes da casa).
+# Os 4 fantasmas começam JUNTOS, lado a lado, no centro da casa (linha 14, colunas 12 a 15).
 POS_INICIAIS_FANTASMAS = {
     "fantasmavermelho": (14, 12),
     "fantasmaazul": (14, 13),
     "fantasmaverde": (14, 14),
-    "fantasmabranco": (14, 16),
+    "fantasmabranco": (14, 15),
 }
 
 # Células do interior da casa (4 = vazio; 7, 8, 10 = marcadores de fantasma).
@@ -158,19 +160,25 @@ INTERVALO_POLLING = 2                # segundos entre verificações de nova jog
 # CARREGAMENTO DE IMAGENS (COM CACHE E REDIMENSIONAMENTO)
 # =====================================
 try:
-    _RESAMPLE = Image.Resampling.NEAREST
+    _RESAMPLE = Image.Resampling.LANCZOS
 except AttributeError:  # Pillow < 9.1
-    _RESAMPLE = Image.NEAREST
+    _RESAMPLE = Image.LANCZOS
+
+# True: pastilhas desenhadas em CSS (círculos nítidos, ignora assets/pastilha*.png).
+PASTILHAS_EM_CSS = False
+# "classico": paredes só com contorno neon (estilo Pac-Man) | "bloco": quadrados azuis cheios.
+ESTILO_PAREDES = "classico"
 
 ARQUIVOS_IMAGENS = {
-    "pacman": ("assets/pacman.png", (64, 64)),
-    "fantasmavermelho": ("assets/fantasmavermelho.png", (64, 64)),
-    "fantasmaazul": ("assets/fantasmaazul.png", (64, 64)),
-    "fantasmaverde": ("assets/fantasmaverde.png", (64, 64)),
-    "fantasmabranco": ("assets/fantasmabranco.png", (64, 64)),
-    "porta": ("assets/porta.png", (64, 32)),
-    "pastilha": ("assets/pastilha.png", (32, 32)),
-    "superpastilha": ("assets/superpastilha.png", (48, 48)),
+    # Tamanhos máximos (a proporção é mantida). Maiores que a tela: o navegador reduz suavemente.
+    "pacman": ("assets/pacman.png", (96, 96)),
+    "fantasmavermelho": ("assets/fantasmavermelho.png", (96, 96)),
+    "fantasmaazul": ("assets/fantasmaazul.png", (96, 96)),
+    "fantasmaverde": ("assets/fantasmaverde.png", (96, 96)),
+    "fantasmabranco": ("assets/fantasmabranco.png", (96, 96)),
+    "porta": ("assets/porta.png", (96, 48)),
+    "pastilha": ("assets/pastilha.png", (64, 64)),
+    "superpastilha": ("assets/superpastilha.png", (80, 80)),
 }
 
 
@@ -181,9 +189,13 @@ def _carregar_imagem_base64(caminho, tamanho=None):
     try:
         with Image.open(caminho) as original:
             img = original.convert("RGBA")
+        # Remove a margem transparente: o desenho passa a preencher toda a casa do tabuleiro.
+        caixa = img.getchannel("A").getbbox()
+        if caixa:
+            img = img.crop(caixa)
         if tamanho:
-            # NEAREST para não borrar a pixel art
-            img = img.resize(tamanho, _RESAMPLE)
+            # LANCZOS + thumbnail: reduz com suavização e mantém a proporção (sem serrilhado).
+            img.thumbnail(tamanho, _RESAMPLE)
         buf = BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode()
@@ -206,7 +218,7 @@ def obter_imagens():
 # =====================================
 # Aumente SCHEMA_SALA sempre que mudar o formato do dicionário da sala: o cache
 # (@st.cache_resource) sobrevive a atualizações de código e manteria salas antigas.
-SCHEMA_SALA = 4
+SCHEMA_SALA = 5
 
 
 @st.cache_resource
@@ -608,16 +620,21 @@ EMOJIS = {
 CSS_TABULEIRO = """
 .pm-board{display:grid;grid-template-columns:repeat(__COLUNAS__,minmax(0,1fr));aspect-ratio:__COLUNAS__/__LINHAS__;width:100%;max-width:min(100%,960px,calc((100vh - 40px) * __COLUNAS__ / __LINHAS__));margin:0 auto;background:#000;container-type:inline-size}
 .pm-cell{position:relative;aspect-ratio:1/1;overflow:hidden;background:#000}
-.pm-wall{background:#1a1aff;border:1px solid #0000aa;border-radius:2px;box-sizing:border-box}
-.pm-spr{background-repeat:no-repeat;background-position:center;background-size:contain;image-rendering:pixelated}
+.pm-wall{background:#070b2e;box-sizing:border-box}
+.pm-wt{border-top:2px solid #3d6bff;border-top:calc(100cqw / __COLUNAS__ * .11) solid #3d6bff}
+.pm-wb{border-bottom:2px solid #3d6bff;border-bottom:calc(100cqw / __COLUNAS__ * .11) solid #3d6bff}
+.pm-wl{border-left:2px solid #3d6bff;border-left:calc(100cqw / __COLUNAS__ * .11) solid #3d6bff}
+.pm-wr{border-right:2px solid #3d6bff;border-right:calc(100cqw / __COLUNAS__ * .11) solid #3d6bff}
+.pm-bloco{background:#1a1aff;border:1px solid #0000aa;border-radius:2px;box-sizing:border-box}
+.pm-spr{background-repeat:no-repeat;background-position:center;background-size:contain}
 .pm-item{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
 .pm-char{width:90%;height:90%;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
 .pm-pacman{animation:pm-girar .3s linear infinite}
 @keyframes pm-girar{from{transform:translate(-50%,-50%) rotate(0deg)}to{transform:translate(-50%,-50%) rotate(360deg)}}
 .pm-comestivel{filter:sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(.7)}
 .pm-poder{box-shadow:inset 0 0 10px rgba(255,100,100,.8)}
-.pm-pastilha{width:40%;height:40%}
-.pm-super{width:70%;height:70%}
+.pm-pastilha{width:50%;height:50%}
+.pm-super{width:80%;height:80%}
 .pm-pastilha-css{width:22%;height:22%;border-radius:50%;background:#ffb8ae}
 .pm-super-css{width:55%;height:55%;border-radius:50%;background:#ffb8ae;animation:pm-pulsa .8s ease-in-out infinite alternate}
 @keyframes pm-pulsa{from{opacity:.45}to{opacity:1}}
@@ -644,6 +661,11 @@ def html_tabuleiro(estado):
             return f'<div class="pm-spr pm-item {classes} pm-spr-{nome}"></div>'
         return f'<div class="pm-item pm-emoji {classes}">{EMOJIS[nome]}</div>'
 
+    def parede(r, c):  # fora do mapa conta como parede (sem contorno na borda externa)
+        return r < 0 or r >= LINHAS or c < 0 or c >= COLUNAS or LABIRINTO[r][c] == 1
+
+    usar_imagem_pastilha = "pastilha" in ok and not PASTILHAS_EM_CSS
+    usar_imagem_super = "superpastilha" in ok and not PASTILHAS_EM_CSS
     comidas = estado["pastilhas_comidas"]
     poder = estado["poder_ativo"] > 0
     fantasmas_em = {}
@@ -654,15 +676,23 @@ def html_tabuleiro(estado):
     for r, linha in enumerate(LABIRINTO):
         for c, tipo in enumerate(linha):
             if tipo == 1:
-                celulas.append('<div class="pm-cell pm-wall"></div>')
+                if ESTILO_PAREDES == "bloco":
+                    celulas.append('<div class="pm-cell pm-bloco"></div>')
+                else:
+                    lados = "".join(
+                        f" pm-w{letra}"
+                        for letra, (dr, dc) in (("t", (-1, 0)), ("b", (1, 0)), ("l", (0, -1)), ("r", (0, 1)))
+                        if not parede(r + dr, c + dc)
+                    )
+                    celulas.append(f'<div class="pm-cell pm-wall{lados}"></div>')
                 continue
             pos = (r, c)
             filhos = []
             if tipo == 0 and pos not in comidas:
-                filhos.append(sprite("pastilha", "pm-pastilha") if "pastilha" in ok
+                filhos.append(sprite("pastilha", "pm-pastilha") if usar_imagem_pastilha
                               else '<div class="pm-item pm-pastilha-css"></div>')
             elif tipo == 2 and pos not in comidas:
-                filhos.append(sprite("superpastilha", "pm-super") if "superpastilha" in ok
+                filhos.append(sprite("superpastilha", "pm-super") if usar_imagem_super
                               else '<div class="pm-item pm-super-css"></div>')
             elif tipo == 9:
                 filhos.append(sprite("porta", "pm-porta") if "porta" in ok
@@ -729,24 +759,22 @@ st.session_state.setdefault("input_sala", st.query_params.get("sala", "TESTE01")
 _papel_url = st.query_params.get("papel", "pacman")
 st.session_state.setdefault("input_papel", _papel_url if _papel_url in PAPEIS else "pacman")
 
-with st.expander("⚙️ Configuração da sala e reinício", expanded=False):
-    cfg1, cfg2 = st.columns(2)
-    with cfg1:
-        st.text_input("Código da Sala:", key="input_sala", max_chars=20)
-    with cfg2:
-        st.radio(
-            "Seu Papel:",
-            PAPEIS,
-            key="input_papel",
-            horizontal=True,
-            format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas",
-        )
+with st.sidebar:
+    st.header("⚙️ Configuração")
+    st.text_input("Código da Sala:", key="input_sala", max_chars=20)
+    st.radio(
+        "Seu Papel:",
+        PAPEIS,
+        key="input_papel",
+        format_func=lambda x: "🟡 Pac-Man" if x == "pacman" else "👻 Fantasmas",
+    )
     st.caption("Abra duas abas (ou dois aparelhos) com o mesmo código, cada um com um papel.")
 
     faltando = [k for k, v in obter_imagens().items() if not v]
     if faltando:
         st.warning("Assets não encontrados (usando emojis no lugar): " + ", ".join(faltando))
 
+    st.divider()
     slot_reinicio = st.container()  # preenchido mais abaixo, quando soubermos se pode jogar
 
 codigo = normalizar_codigo(st.session_state["input_sala"])
@@ -778,7 +806,7 @@ if estado is None:
 if vigiar_sala is not None:
     vigiar_sala(codigo, papel, token, estado["versao"], pode_jogar)
 
-# ---- Reinício (dentro do expander de configuração) ----
+# ---- Reinício (na barra lateral) ----
 with slot_reinicio:
     if pode_jogar:
         confirmar = st.checkbox("Confirmo reiniciar a partida", key="conf_reset")
@@ -831,7 +859,7 @@ if estado["fase"] != "jogando":
 elif not pode_jogar:
     st.warning(
         "Este papel já está sendo usado por outra pessoa nesta sala. "
-        "Escolha o outro papel em ⚙️ Configuração ou aguarde (o papel é liberado após "
+        "Escolha o outro papel no menu lateral ou aguarde (o papel é liberado após "
         f"{PRESENCA_TIMEOUT}s sem atividade)."
     )
 
