@@ -184,21 +184,26 @@ ARQUIVOS_IMAGENS = {
 
 
 def _carregar_imagem_base64(caminho, tamanho=None):
-    """Lê, recorta a margem transparente, centraliza em um canvas fixo e codifica em base64.
-    Garante que o fantasma vermelho tenha exatamente o mesmo tamanho visual dos outros."""
+    """Lê, ignora pixels quase transparentes ao recortar e força o mesmo tamanho visual."""
     if not caminho.exists():
         return None
     try:
         with Image.open(caminho) as original:
             img = original.convert("RGBA")
-        # Remove a margem transparente: o desenho passa a preencher toda a casa do tabuleiro.
-        caixa = img.getchannel("A").getbbox()
+        # Ignora pixels fantasma/sujeira quase invisíveis (alpha < 20) antes de recortar
+        alfa = img.getchannel("A")
+        mascara = alfa.point(lambda p: 255 if p > 20 else 0)
+        caixa = mascara.getbbox()
         if caixa:
             img = img.crop(caixa)
         if tamanho:
             img.thumbnail(tamanho, _RESAMPLE)
             canvas = Image.new("RGBA", tamanho, (0, 0, 0, 0))
-            canvas.paste(img, ((tamanho[0] - img.width) // 2, (tamanho[1] - img.height) // 2), img)
+            canvas.paste(
+                img,
+                ((tamanho[0] - img.width) // 2, (tamanho[1] - img.height) // 2),
+                img,
+            )
             img = canvas
         buf = BytesIO()
         img.save(buf, format="PNG", optimize=True)
@@ -208,8 +213,8 @@ def _carregar_imagem_base64(caminho, tamanho=None):
 
 
 @st.cache_data(show_spinner=False)
-def obter_imagens():
-    """Carrega todos os assets UMA vez (e não a cada rerun do Streamlit)."""
+def obter_imagens(versao_assets=2):
+    """Carrega todos os assets UMA vez (mude versao_assets se trocar algum PNG)."""
     base = Path(__file__).parent
     return {
         chave: _carregar_imagem_base64(base / rel, tam)
@@ -631,6 +636,7 @@ CSS_TABULEIRO = """
 .pm-spr{background-repeat:no-repeat;background-position:center;background-size:contain}
 .pm-item{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%)}
 .pm-char{width:90%;height:90%;filter:drop-shadow(0 0 3px rgba(0,0,0,.8))}
+.pm-spr-fantasmavermelho{width:102%;height:102%}
 .pm-pacman{animation:pm-girar .3s linear infinite}
 @keyframes pm-girar{from{transform:translate(-50%,-50%) rotate(0deg)}to{transform:translate(-50%,-50%) rotate(360deg)}}
 .pm-comestivel{filter:sepia(1) saturate(3) hue-rotate(240deg) brightness(1.5) opacity(.7)}
