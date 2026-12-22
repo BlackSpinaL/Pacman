@@ -73,8 +73,8 @@ LABIRINTO = [
 
 LINHAS = len(LABIRINTO)
 COLUNAS = len(LABIRINTO[0])
-# Falha cedo e com mensagem clara se alguma linha do mapa tiver tamanho errado.
-assert all(len(_l) == COLUNAS for _l in LABIRINTO), "Todas as linhas do LABIRINTO devem ter o mesmo tamanho."
+if not all(len(_l) == COLUNAS for _l in LABIRINTO):
+    raise ValueError("Todas as linhas do LABIRINTO devem ter o mesmo tamanho.")
 
 
 def _localizar(marcador):
@@ -104,8 +104,10 @@ CASA_FANTASMAS = frozenset(
 SAIDAS_DA_CASA = [
     (r - 1, c) for r, linha in enumerate(LABIRINTO) for c, v in enumerate(linha) if v == 9
 ]
-assert all(p in CASA_FANTASMAS for p in POS_INICIAIS_FANTASMAS.values()), "Fantasmas devem iniciar na casa."
-assert SAIDAS_DA_CASA, "O labirinto precisa ter ao menos uma porta (9)."
+if not all(p in CASA_FANTASMAS for p in POS_INICIAIS_FANTASMAS.values()):
+    raise ValueError("Fantasmas devem iniciar na casa.")
+if not SAIDAS_DA_CASA:
+    raise ValueError("O labirinto precisa ter ao menos uma porta (9).")
 
 
 def saida_da_casa(pos):
@@ -155,7 +157,6 @@ MAX_SALAS = 100
 SALA_TTL_SEGUNDOS = 2 * 60 * 60      # salas inativas por 2h são removidas
 PRESENCA_TIMEOUT = 20                # segundos sem sinal => papel liberado
 INTERVALO_POLLING = 2                # segundos entre verificações de nova jogada
-
 # =====================================
 # CARREGAMENTO DE IMAGENS (COM CACHE E REDIMENSIONAMENTO)
 # =====================================
@@ -164,8 +165,8 @@ try:
 except AttributeError:  # Pillow < 9.1
     _RESAMPLE = Image.LANCZOS
 
-# True: pastilhas desenhadas em CSS (círculos nítidos, ignora assets/pastilha*.png).
-PASTILHAS_EM_CSS = False
+# True: pastilhas desenhadas em CSS (brancas e superpastilhas azuis, ideal para daltonismo).
+PASTILHAS_EM_CSS = True
 # "classico": paredes só com contorno neon (estilo Pac-Man) | "bloco": quadrados azuis cheios.
 ESTILO_PAREDES = "classico"
 
@@ -183,7 +184,8 @@ ARQUIVOS_IMAGENS = {
 
 
 def _carregar_imagem_base64(caminho, tamanho=None):
-    """Lê, redimensiona e codifica uma imagem. Retorna None se não existir/for inválida."""
+    """Lê, recorta a margem transparente, centraliza em um canvas fixo e codifica em base64.
+    Garante que o fantasma vermelho tenha exatamente o mesmo tamanho visual dos outros."""
     if not caminho.exists():
         return None
     try:
@@ -194,8 +196,10 @@ def _carregar_imagem_base64(caminho, tamanho=None):
         if caixa:
             img = img.crop(caixa)
         if tamanho:
-            # LANCZOS + thumbnail: reduz com suavização e mantém a proporção (sem serrilhado).
             img.thumbnail(tamanho, _RESAMPLE)
+            canvas = Image.new("RGBA", tamanho, (0, 0, 0, 0))
+            canvas.paste(img, ((tamanho[0] - img.width) // 2, (tamanho[1] - img.height) // 2), img)
+            img = canvas
         buf = BytesIO()
         img.save(buf, format="PNG", optimize=True)
         return base64.b64encode(buf.getvalue()).decode()
@@ -321,7 +325,7 @@ def _vigiar_sala(codigo, papel, token, versao_vista, pode_jogar):
             if pode_jogar:
                 reivindicar_papel(sala, papel, token)
             atual = sala["versao"]
-    if atual != versao_vista:
+    if atual is not None and atual != versao_vista:
         st.rerun()
 
 
@@ -330,9 +334,7 @@ if hasattr(st, "fragment"):
     vigiar_sala = st.fragment(run_every=INTERVALO_POLLING)(_vigiar_sala)
 else:  # pragma: no cover
     vigiar_sala = None
-
-
-# =====================================
+    # =====================================
 # LÓGICA DO JOGO
 # =====================================
 def verificar_parede(labirinto, r, c):
@@ -356,6 +358,8 @@ def mover(pos, direcao, labirinto, personagem):
         return pos, "parede"
     if labirinto[nr][nc] == 9:
         return pos, "porta"  # ninguém atravessa a porta andando: fantasmas saem sozinhos
+    if personagem == "pacman" and (nr, nc) in CASA_FANTASMAS:
+        return pos, "porta"  # impede o Pac-Man de entrar na casa dos fantasmas
     return (nr, nc), "ok"
 
 
@@ -604,9 +608,7 @@ def aplicar_acao(sala, papel, token, acao, valor=None):
 
     tocar(sala)
     return True, None
-
-
-# =====================================
+    # =====================================
 # RENDERIZAÇÃO DO TABULEIRO (HTML/CSS puro, sem iframe: acompanha a largura da tela)
 # =====================================
 EMOJIS = {
@@ -635,9 +637,9 @@ CSS_TABULEIRO = """
 .pm-poder{box-shadow:inset 0 0 10px rgba(255,100,100,.8)}
 .pm-pastilha{width:50%;height:50%}
 .pm-super{width:80%;height:80%}
-.pm-pastilha-css{width:22%;height:22%;border-radius:50%;background:#ffb8ae}
-.pm-super-css{width:55%;height:55%;border-radius:50%;background:#ffb8ae;animation:pm-pulsa .8s ease-in-out infinite alternate}
-@keyframes pm-pulsa{from{opacity:.45}to{opacity:1}}
+.pm-pastilha-css{width:24%;height:24%;border-radius:50%;background:#FFFFFF;box-shadow:0 0 3px rgba(255,255,255,.7)}
+.pm-super-css{width:60%;height:60%;border-radius:50%;background:#00BFFF;border:2px solid #FFFFFF;box-shadow:0 0 8px #00BFFF;animation:pm-pulsa .8s ease-in-out infinite alternate}
+@keyframes pm-pulsa{from{opacity:.55}to{opacity:1}}
 .pm-porta{width:100%;height:50%}
 .pm-porta-css{width:100%;height:20%;background:#ffb8de}
 .pm-emoji{display:flex;align-items:center;justify-content:center;line-height:1;font-size:clamp(9px,2.6vw,22px);font-size:calc(100cqw / __COLUNAS__ * .75)}
@@ -711,9 +713,7 @@ def html_tabuleiro(estado):
 
 def renderizar_tabuleiro(estado):
     st.markdown(html_tabuleiro(estado), unsafe_allow_html=True)
-
-
-# =====================================
+    # =====================================
 # CALLBACKS (rodam ANTES do rerun, com o estado real do servidor)
 # =====================================
 def cb_acao(codigo, papel, token, acao, valor=None):
